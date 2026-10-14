@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
+import BeX5Panel from './BeX5Panel.jsx';
+import { Empty, Modal } from './Ui.jsx';
 
 const settingsFields = [
   ['jar_dir', 'JAR包目录', 'text', '/opt/app/jars'],
@@ -39,23 +41,6 @@ async function readActionResult(res) {
   return data;
 }
 
-function Modal({ title, icon, children, footer, onClose }) {
-  return (
-    <div className="react-modal-backdrop" role="dialog" aria-modal="true">
-      <div className="modal-dialog modal-lg react-modal">
-        <div className="modal-content">
-          <div className="modal-header">
-            <h5 className="modal-title"><i className={`bi ${icon} me-2`} />{title}</h5>
-            <button type="button" className="btn-close" onClick={onClose} />
-          </div>
-          <div className="modal-body">{children}</div>
-          <div className="modal-footer">{footer}</div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 function AuthFields({ prefix, title, settings, setSettings }) {
   const useKey = String(settings[`${prefix}_use_private_key`] || '') === 'true';
   const update = (key, value) => setSettings((data) => ({ ...data, [key]: value }));
@@ -77,6 +62,9 @@ export default function App() {
     return saved === '1' || (!saved && window.matchMedia('(prefers-color-scheme: dark)').matches);
   });
   const [activeTab, setActiveTab] = useState('deploy');
+  const [activeWorkspace, setActiveWorkspace] = useState('jar');
+  const [bex5Visited, setBex5Visited] = useState(false);
+  const [bex5SettingsOpen, setBex5SettingsOpen] = useState(false);
   const [servers, setServers] = useState([]);
   const [jars, setJars] = useState([]);
   const [selectedJars, setSelectedJars] = useState(new Set());
@@ -886,25 +874,29 @@ export default function App() {
   const pendingScheduled = scheduledTasks.filter((task) => task.status === 'pending').length;
 
   return (
-    <>
-      <nav className="navbar navbar-expand-lg navbar-dark mb-4">
+    <div className="deployment-app">
+      <nav className="navbar navbar-expand-lg navbar-dark deployment-navbar">
         <div className="container">
           <div className="d-flex align-items-center">
             <i className="bi bi-rocket-takeoff me-2" />
-            <span className="navbar-brand mb-0 h1">JAR包部署管理系统</span>
+            <span className="navbar-brand mb-0 h1">部署管理平台</span>
+          </div>
+          <div className="workspace-nav" aria-label="功能区切换">
+            <button type="button" aria-pressed={activeWorkspace === 'jar'} className={activeWorkspace === 'jar' ? 'active' : ''} onClick={() => setActiveWorkspace('jar')}><i className="bi bi-box-seam" aria-hidden="true" /> JAR 后端</button>
+            <button type="button" aria-pressed={activeWorkspace === 'bex5'} className={activeWorkspace === 'bex5' ? 'active' : ''} onClick={() => { setBex5Visited(true); setActiveWorkspace('bex5'); }}><i className="bi bi-window" aria-hidden="true" /> BeX5 更新</button>
           </div>
           <div className="d-flex align-items-center gap-2">
             <button id="darkModeToggle" onClick={() => setDarkMode((value) => !value)} title="切换深色模式">
               <i className={`bi ${darkMode ? 'bi-sun' : 'bi-moon-stars'}`} />
             </button>
-            <button className="btn btn-sm nav-ghost-btn" onClick={() => setSettingsOpen(true)}>
-              <i className="bi bi-gear" /> 设置
+            <button className="btn btn-sm nav-ghost-btn" onClick={() => activeWorkspace === 'jar' ? setSettingsOpen(true) : setBex5SettingsOpen(true)}>
+              <i className="bi bi-gear" aria-hidden="true" /> {activeWorkspace === 'jar' ? 'JAR 设置' : 'BeX5 设置'}
             </button>
           </div>
         </div>
       </nav>
 
-      <main className="container app-main">
+      <main className="container app-main" hidden={activeWorkspace !== 'jar'}>
         <div className="main-layout">
           <aside className="left-col">
             <section className="card mb-4">
@@ -965,7 +957,7 @@ export default function App() {
             </section>
 
             <section className="card mb-4">
-              <div className="card-header d-flex justify-content-between align-items-center">
+              <div className="card-header jar-list-header d-flex justify-content-between align-items-center">
                 <span><span className="section-icon jar"><i className="bi bi-box-seam" /></span>JAR包列表 <span className="section-count">{jars.length}个</span></span>
                 <div className="d-flex align-items-center gap-2">
                   {uploading && <span className="upload-progress"><span className="spinner-border text-primary" />{uploadText || '上传中...'}</span>}
@@ -1064,9 +1056,11 @@ export default function App() {
         </div>
       </main>
 
-      {settingsOpen && (
+      {bex5Visited && <BeX5Panel active={activeWorkspace === 'bex5'} settingsOpen={bex5SettingsOpen} onOpenSettings={() => setBex5SettingsOpen(true)} onCloseSettings={() => setBex5SettingsOpen(false)} />}
+
+      {settingsOpen && activeWorkspace === 'jar' && (
         <Modal
-          title="系统设置"
+          title="JAR 设置"
           icon="bi-gear"
           onClose={() => setSettingsOpen(false)}
           footer={<><button className="btn btn-outline-secondary" onClick={() => setSettingsOpen(false)}>取消</button><button className="btn btn-primary" onClick={saveSettings}>保存配置</button></>}
@@ -1184,16 +1178,12 @@ export default function App() {
       <div className="toast-stack">
         {toasts.map((item) => <div className={`react-toast toast-${item.type}`} key={item.id}>{item.message}</div>)}
       </div>
-    </>
+    </div>
   );
 }
 
 function ActionIcon({ type, icon, title, onClick }) {
   return <button className={`action-icon ${type}`} title={title} onClick={onClick}><i className={`bi ${icon}`} /></button>;
-}
-
-function Empty({ icon, text }) {
-  return <div className="empty-state"><i className={`bi ${icon}`} /><p>{text}</p></div>;
 }
 
 function TabButton({ id, activeTab, setActiveTab, icon, label, badge, onClick }) {

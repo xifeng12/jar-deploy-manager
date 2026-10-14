@@ -12,6 +12,7 @@ from crypto_utils import SecretEncryptionError, encrypt, is_encrypted
 from db import get_all_servers, add_server, update_server, delete_server, get_all_settings, set_settings, get_deploy_history
 from jar_names import normalize_jar_name, normalize_jar_names
 from runtime_paths import ensure_runtime_directories, get_runtime_paths, resource_dir
+from bex5.routes import register_bex5
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.urandom(24)
@@ -34,6 +35,7 @@ SECRET_MASK = "********"
 deploy_service = DeployService(socketio)
 task_manager = ScheduleTaskManager(deploy_service, socketio)
 task_manager.recover()
+register_bex5(app, socketio)
 
 logging.basicConfig(level=logging.INFO)
 

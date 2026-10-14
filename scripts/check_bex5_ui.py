@@ -1,0 +1,246 @@
+import io
+import json
+import mimetypes
+import zipfile
+from datetime import datetime, timedelta
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+
+ROOT = Path(__file__).resolve().parents[1]
+OUTPUT = ROOT / 'output' / 'playwright'
+
+
+def main():
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+    state = {'instance_id': 'initial-server', 'status': 'idle', 'operation_id': None, 'revision': 0, 'logs': []}
+    config = {'host': '192.0.2.20', 'port': 22, 'user': 'operator', 'password': '********', 'configured': True}
+    tasks, submissions, imports, errors, captures, confirmations = [], [], [], [], [], []
+    accept_dialogs = True
+    host_key = {'hostname': '192.0.2.20', 'algorithm': 'ssh-ed25519', 'fingerprint': 'SHA256:abcdefghijklmnopqrstuvwxyz0123456789abcdefghi'}
+    modes = {1: '仅前端', 2: '仅模型', 3: '前端 + 模型', 4: '单文件'}
+    jar_state = {'status': 'running', 'operation_id': 'jar-independent', 'operation': 'deploy', 'success': 0, 'fail': 0, 'skip': 0}
+
+    def handle(route):
+        request = route.request
+        path = unquote(urlsplit(request.url).path)
+        code = 200
+        if path == '/api/bex5/config':
+            if request.method == 'POST':
+                code, data = 400, {'error': '模拟配置校验失败，原配置未修改'}
+            else:
+                data = config
+        elif path == '/api/bex5/config/import':
+            overwrite = b'\r\n\r\ntrue\r\n' in request.post_data_buffer
+            imports.append(overwrite)
+            code, data = (200, {'success': True, 'config': config, 'msg': '连接配置已导入；旧定时任务需手动重建'}) if overwrite else (409, {'needs_confirmation': True, 'error': '请确认覆盖'})
+        elif path == '/api/bex5/status':
+            data = state
+        elif path == '/api/bex5/test-connection':
+            state.update(status='completed' if confirmations else 'failed', operation_id=f'connection-{len(confirmations)}',
+                         revision=state['revision'] + 1, mode=0, scope='连接测试',
+                         host_key=None if confirmations else host_key, error=None if confirmations else '尚未信任 SSH 主机，请核对指纹')
+            code, data = 202, {'success': True, 'operation_id': state['operation_id']}
+        elif path == '/api/bex5/host-key/confirm':
+            confirmation = request.post_data_json
+            assert confirmation == {'operation_id': state['operation_id'], 'fingerprint': state['host_key']['fingerprint']}
+            confirmations.append(confirmation)
+            state.update(host_key=None, revision=state['revision'] + 1)
+            data = {'success': True, 'msg': '主机指纹已保存，请重新测试连接后再执行更新'}
+        elif path in ('/api/bex5/deploy', '/api/bex5/deploy/single', '/api/bex5/scheduled-tasks') and request.method == 'POST':
+            body = request.post_data_buffer
+            mode = 4 if b'name="files"' in body else (1 if b'name="dist_zip"' in body else 0) + (2 if b'name="model_zip"' in body else 0)
+            submissions.append((path, mode))
+            if path.endswith('scheduled-tasks'):
+                tasks.append({'id': str(len(tasks) + 1), 'name': '夜间模型更新', 'mode': mode, 'scheduled_at': '2099-10-13T02:00:00', 'status': 'pending'})
+                code, data = 201, {'success': True, 'task_id': tasks[-1]['id']}
+            else:
+                state.update(status='running', operation_id=f'bex5-{len(submissions)}', mode=mode, scope=modes[mode], revision=state['revision'] + 1, cancel_requested=False, logs=[])
+                code, data = 202, {'success': True, 'operation_id': state['operation_id'], 'msg': 'BeX5 更新已开始'}
+        elif path == '/api/bex5/scheduled-tasks':
+            data = tasks
+        elif path.endswith('/cancel') and path.startswith('/api/bex5/scheduled-tasks/'):
+            tasks[-1]['status'] = 'cancelled'
+            data = {'success': True}
+        elif path.startswith('/api/bex5/scheduled-tasks/') and request.method == 'DELETE':
+            tasks.clear()
+            data = {'success': True}
+        elif path == '/api/bex5/cancel':
+            state.update(cancel_requested=True, revision=state['revision'] + 1)
+            data = {'success': True, 'msg': '已请求停止 BeX5 更新，正在等待清理或恢复'}
+        elif path == '/api/servers':
+            data = [{'ip': '192.0.2.1', 'name': '应用服务器', 'jars': [{'name': 'land-es7-biz.jar', 'script': 'es7.sh'}]}]
+        elif path == '/api/config':
+            data = {'connection_mode': 'direct'}
+        elif path == '/api/jars':
+            data = [{'name': 'land-es7-biz.jar', 'size': 1024}]
+        elif path == '/api/deploy/status':
+            data = jar_state
+        elif path in ('/api/logs', '/api/deploy/history', '/api/scheduled-tasks'):
+            data = []
+        elif path == '/static/js/socket.io.min.js':
+            route.fulfill(content_type='application/javascript', body="window.__handlers={};window.io=(ns='/')=>({on(e,cb){(window.__handlers[ns]??={})[e]=cb;},disconnect(){}});window.__emit=(ns,e,data)=>window.__handlers[ns]?.[e]?.(data);")
+            return
+        elif path == '/' or path.startswith('/static/'):
+            file = ROOT / ('static/react/index.html' if path == '/' else path.lstrip('/'))
+            if file.resolve().is_relative_to(ROOT / 'static') and file.is_file():
+                route.fulfill(content_type=mimetypes.guess_type(file)[0] or 'application/octet-stream', body=file.read_bytes())
+            else:
+                route.fulfill(status=404)
+            return
+        else:
+            raise AssertionError(f'Unexpected request: {request.method} {path}')
+        route.fulfill(status=code, content_type='application/json', body=json.dumps(data))
+
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, 'w') as zipped:
+        zipped.writestr('test.txt', 'simulated')
+
+    def file(name):
+        return {'name': name, 'mimeType': 'application/zip', 'buffer': stream.getvalue()}
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page(viewport={'width': 1280, 'height': 900}, color_scheme='light')
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        page.on('dialog', lambda dialog: dialog.accept() if accept_dialogs else dialog.dismiss())
+        page.route('**/*', handle)
+        page.goto('http://127.0.0.1:5000/')
+
+        def shot(label):
+            page.screenshot(path=OUTPUT / f'bex5-{label}.png', full_page=True)
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), label
+            captures.append(label)
+
+        def emit(event, payload, ns='/bex5'):
+            page.evaluate('([ns,event,data]) => window.__emit(ns,event,data)', [ns, event, payload])
+
+        def finish(status='completed'):
+            state.update(status=status, revision=state['revision'] + 1, cancel_requested=False)
+            emit('operation_done', state)
+
+        expect(page.locator('.server-item')).to_have_count(1)
+        shot('jar-desktop-light')
+        page.get_by_role('button', name='BeX5 更新', exact=True).click()
+        panel = page.locator('.bex5-main')
+        submit = panel.get_by_role('button', name='开始 BeX5 更新', exact=True)
+        expect(submit).to_be_disabled()
+        page.get_by_role('button', name='BeX5 设置', exact=True).click()
+        page.get_by_role('dialog').get_by_role('button', name='测试已保存的连接').click()
+        identity = panel.get_by_role('region', name='SSH 主机身份确认')
+        expect(identity).to_contain_text(host_key['fingerprint'])
+        shot('host-key-desktop-light')
+        page.set_viewport_size({'width': 375, 'height': 812})
+        shot('host-key-mobile-light')
+        page.locator('#darkModeToggle').click()
+        shot('host-key-mobile-dark')
+        accept_dialogs = False
+        identity.get_by_role('button', name='确认并信任此主机').click()
+        assert confirmations == []
+        expect(identity).to_be_visible()
+        accept_dialogs = True
+        identity.get_by_role('button', name='确认并信任此主机').click()
+        expect(identity).to_have_count(0)
+        expect(panel).to_contain_text('主机指纹已保存，请重新测试连接后再执行更新')
+        assert len(confirmations) == 1 and submissions == []
+        page.get_by_role('button', name='BeX5 设置', exact=True).click()
+        page.get_by_role('dialog').get_by_role('button', name='测试已保存的连接').click()
+        expect(panel.locator('.bex5-heading .badge')).to_have_text('已完成')
+        page.locator('#darkModeToggle').click()
+        page.set_viewport_size({'width': 1280, 'height': 900})
+        for dist, model, expected in ((True, False, 1), (False, True, 2), (True, True, 3)):
+            panel.get_by_label('前端压缩包', exact=True).set_input_files(file('dist.zip') if dist else [])
+            panel.get_by_label('模型压缩包', exact=True).set_input_files(file('model.zip') if model else [])
+            expect(panel.locator('.bex5-scope strong')).to_have_text(modes[expected])
+            if expected == 3:
+                panel.get_by_role('button', name='定时任务', exact=True).click()
+                panel.get_by_role('button', name='立即更新', exact=True).click()
+                assert panel.get_by_label('前端压缩包', exact=True).evaluate('input=>input.files[0].name') == 'dist.zip'
+                shot('archive-desktop-light')
+            submit.click()
+            expect(submit).to_be_disabled()
+            assert submissions[-1] == ('/api/bex5/deploy', expected)
+            log = {'id': expected, 'operation_id': state['operation_id'], 'message': '仅 BeX5 日志：正在更新模型', 'level': 'info'}
+            state['logs'] = [log]
+            emit('log', log)
+            expect(panel.locator('.bex5-logs')).to_contain_text('仅 BeX5 日志')
+            if expected == 3:
+                page.get_by_role('button', name='JAR 后端', exact=True).click()
+                expect(page.locator('.app-main').first).not_to_contain_text('仅 BeX5 日志')
+                expect(page.locator('.deploy-actions button').filter(has_text='停止部署')).to_be_visible()
+                page.get_by_role('button', name='BeX5 更新', exact=True).click()
+                expect(submit).to_be_disabled()
+                page.reload()
+                page.get_by_role('button', name='BeX5 更新', exact=True).click()
+                expect(submit).to_be_disabled()
+                expect(panel.locator('.bex5-logs')).to_contain_text('仅 BeX5 日志')
+                panel.get_by_role('button', name='停止 BeX5 任务', exact=True).click()
+                expect(panel.get_by_role('button', name='正在停止…', exact=True)).to_be_disabled()
+                expect(submit).to_be_disabled()
+                shot('running-desktop-light')
+            finish()
+        page.set_viewport_size({'width': 768, 'height': 1024})
+        page.locator('#darkModeToggle').click()
+        panel.get_by_role('button', name='定时任务', exact=True).click()
+        panel.get_by_label('模型压缩包', exact=True).set_input_files(file('model.zip'))
+        panel.get_by_label('执行时间（本机时间）').fill((datetime.now() + timedelta(days=1)).isoformat(timespec='minutes'))
+        panel.get_by_label('任务名称（可选）').fill('夜间模型更新')
+        panel.get_by_role('button', name='创建 BeX5 定时任务', exact=True).click()
+        expect(panel.locator('.bex5-task')).to_have_count(1)
+        shot('scheduled-tablet-dark')
+        panel.get_by_role('button', name='取消任务', exact=True).click()
+        expect(panel.locator('.bex5-task')).to_contain_text('已取消')
+        panel.get_by_role('button', name='删除记录及上传文件').click()
+        expect(panel.locator('.bex5-task')).to_have_count(0)
+        panel.get_by_role('button', name='立即更新', exact=True).click()
+        panel.get_by_label('单文件更新', exact=True).check()
+        panel.get_by_label('选择文件（可多选）').set_input_files([file('one.w'), file('two.w')])
+        panel.get_by_label('one.w 的相对路径').fill('UI2/one.w')
+        panel.get_by_label('two.w 的相对路径').fill('BIZ/two.w')
+        page.set_viewport_size({'width': 375, 'height': 812})
+        shot('single-mobile-dark')
+        submit.click()
+        assert submissions[-1] == ('/api/bex5/deploy/single', 4)
+        finish('failed')
+        state.update(error='模拟编译失败，已恢复备份')
+        emit('operation_done', state)
+        page.get_by_role('button', name='BeX5 设置', exact=True).click()
+        dialog = page.get_by_role('dialog')
+        expect(dialog.get_by_label('密码（留空保留原密码）')).to_have_value('********')
+        dialog.get_by_role('button', name='保存 BeX5 配置').click()
+        expect(dialog.get_by_role('alert')).to_have_text('模拟配置校验失败，原配置未修改')
+        dialog.get_by_label('旧配置文件').set_input_files({'name': 'settings.json', 'mimeType': 'application/json', 'buffer': b'{}'})
+        dialog.get_by_role('button', name='导入连接配置', exact=True).click()
+        expect(dialog.get_by_role('alert')).to_contain_text('连接配置已导入')
+        assert imports == [False, True]
+        shot('settings-mobile-dark')
+        dialog.locator('.modal-body').hover()
+        page.mouse.wheel(0, 700)
+        expect(dialog.get_by_role('button', name='导入连接配置', exact=True)).to_be_in_viewport()
+        shot('settings-mobile-dark-scrolled')
+        page.keyboard.press('Escape')
+        expect(dialog).to_have_count(0)
+        page.locator('#darkModeToggle').click()
+        expect(panel).not_to_contain_text('BeX5 更新已开始')
+        shot('single-mobile-light')
+        state.update(instance_id='restarted-server', status='idle', operation_id=None, revision=0, logs=[], error=None)
+        emit('connect', {})
+        expect(panel.locator('.bex5-heading .badge')).to_have_text('未开始')
+        page.get_by_role('button', name='JAR 后端', exact=True).click()
+        expect(page.locator('.deploy-actions button').filter(has_text='停止部署')).to_be_visible()
+        shot('jar-mobile-light')
+        page.locator('.app-main').first.hover()
+        page.mouse.wheel(0, 1700)
+        expect(page.locator('.deploy-actions button').filter(has_text='停止部署')).to_be_in_viewport()
+        shot('jar-mobile-light-scrolled')
+        assert errors == [], errors
+        result = {'result': 'PASS', 'submissions': submissions, 'import_confirmation': imports, 'host_key_confirmation': confirmations, 'page_errors': errors, 'screenshots': captures}
+        (OUTPUT / 'bex5-ui-result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(json.dumps(result, ensure_ascii=False))
+        browser.close()
+
+
+if __name__ == '__main__':
+    main()

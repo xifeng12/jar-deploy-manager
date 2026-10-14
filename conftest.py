@@ -9,6 +9,12 @@ os.environ["DEPLOY_HOME"] = _test_home.name
 
 
 def pytest_unconfigure(config):
+    application = sys.modules.get("app")
+    if application is not None:
+        for name in ("bex5_scheduler", "bex5"):
+            component = application.app.extensions.get(name)
+            if component is not None:
+                component.close()
     database = sys.modules.get("db")
     if database is not None and database._conn is not None:
         database._conn.close()

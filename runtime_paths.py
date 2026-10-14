@@ -28,6 +28,14 @@ class RuntimePaths:
     def known_hosts(self) -> Path:
         return self.home / "known_hosts"
 
+    @property
+    def bex5(self) -> Path:
+        return self.home / "data" / "bex5"
+
+    @property
+    def bex5_logs(self) -> Path:
+        return self.logs / "bex5"
+
 
 def resource_dir() -> Path:
     if getattr(sys, "frozen", False):
