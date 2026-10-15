@@ -225,9 +225,11 @@ class BeX5DeployService:
     def _clear_cache(self):
         self.log(f'  GET {CLEAR_CACHE_URL}')
         try:
-            resp = requests.get(CLEAR_CACHE_URL, timeout=30)
-            resp.raise_for_status()
-            self.log(f'  ✓ 清缓存 HTTP {resp.status_code}')
+            with requests.Session() as session:
+                session.trust_env = False
+                resp = session.get(CLEAR_CACHE_URL, timeout=30)
+                resp.raise_for_status()
+                self.log(f'  ✓ 清缓存 HTTP {resp.status_code}')
         except requests.RequestException as e:
             self.log(f'  ✗ 清缓存失败: {e}', 'error')
             raise RuntimeError(f'清缓存失败: {e}') from e
