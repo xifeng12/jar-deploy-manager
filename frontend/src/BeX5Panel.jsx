@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Empty, Modal } from './Ui.jsx';
+import { Empty, Modal, ScheduleTimeInput, normalizeScheduleTime } from './Ui.jsx';
 
 const modeNames = { 0: '连接测试', 1: '仅前端', 2: '仅模型', 3: '前端 + 模型', 4: '单文件' };
 const statusNames = { idle: '未开始', pending: '等待中', running: '执行中', completed: '已完成', failed: '失败', cancelled: '已取消', expired: '已过期' };
@@ -7,7 +7,7 @@ const statusStyles = { completed: 'success', running: 'primary', pending: 'warni
 const initialConfig = { host: '', port: 22, user: 'root', password: '', configured: false };
 
 function newDraft() {
-  return { kind: 'archive', distFile: null, modelFile: null, files: [], basePath: '/home/Bex5_v3.9/model/', name: '', scheduledAt: '' };
+  return { kind: 'archive', distFile: null, modelFile: null, files: [], basePath: '/home/Bex5_v3.9/model/', name: '', date: '', time: '' };
 }
 
 function scopeName(draft) {
@@ -38,7 +38,7 @@ function makeForm(draft) {
     if (!draft.basePath.trim()) throw new Error('请输入模型根路径');
     if (draft.files.some((item) => !item.path.trim())) throw new Error('请为每个文件填写目标路径');
     draft.files.forEach((item) => form.append('files', item.file));
-    form.append('base_path', draft.basePath.trim());
+    form.append('base_path', draft.basePath.trim().replace(/\\/g, '/').replace(/\/+$/, ''));
     form.append('rel_paths', JSON.stringify(draft.files.map((item) => item.path.trim())));
   }
   return form;
@@ -101,12 +101,12 @@ function UpdateForm({ draft, onChange, disabled, prefix }) {
       ) : (
         <div className="bex5-single-form">
           <label className="form-field"><span>选择文件（可多选）</span><input ref={singleRef} className="form-control" type="file" multiple disabled={disabled} onChange={(event) => update('files', Array.from(event.target.files).map((file) => ({ file, path: file.name.normalize('NFKC').replace(/(?:\s*\(\d+\))+(?=\.[^.]+$)/g, '') })))} /></label>
-          <label className="form-field"><span>模型根路径</span><input className="form-control" value={draft.basePath} disabled={disabled} onChange={(event) => update('basePath', event.target.value)} /></label>
+          <label className="form-field"><span>模型根路径</span><input className="form-control" value={draft.basePath} disabled={disabled} onChange={(event) => update('basePath', event.target.value.replace(/\\/g, '/'))} /></label>
           {draft.files.map((item, index) => (
             <label className="form-field bex5-file-path" key={`${item.file.name}-${index}`}>
               <span>{item.file.name} 的相对路径</span>
               <input className="form-control" value={item.path} disabled={disabled} onChange={(event) => update('files', draft.files.map((entry, entryIndex) => entryIndex === index ? { ...entry, path: event.target.value.replace(/\\/g, '/') } : entry))} />
-              <small>目标：{draft.basePath.replace(/\/+$/, '')}/{item.path}</small>
+              <small>目标：{draft.basePath.trim().replace(/\\/g, '/').replace(/\/+$/, '')}/{item.path.trim()}</small>
             </label>
           ))}
         </div>
@@ -207,9 +207,12 @@ export default function BeX5Panel({ active, settingsOpen, onOpenSettings, onClos
     try {
       const form = makeForm(draft);
       if (isScheduled) {
-        if (!draft.scheduledAt || new Date(draft.scheduledAt).getTime() <= Date.now()) throw new Error('请选择晚于当前时间的执行时间');
+        const time = normalizeScheduleTime(draft.time);
+        if (!draft.date || !time) throw new Error('请选择日期，并输入 24 小时制时间');
+        const scheduledAt = `${draft.date}T${time}`;
+        if (new Date(scheduledAt).getTime() <= Date.now()) throw new Error('请选择晚于当前时间的执行时间');
         form.append('name', draft.name.trim());
-        form.append('scheduled_at', draft.scheduledAt);
+        form.append('scheduled_at', scheduledAt);
       }
       setSubmitting(true);
       const path = isScheduled ? '/scheduled-tasks' : draft.kind === 'single' ? '/deploy/single' : '/deploy';
@@ -328,7 +331,14 @@ export default function BeX5Panel({ active, settingsOpen, onOpenSettings, onClos
           <form className="card-body" onSubmit={submit}>
             {tab === 'scheduled' && <div className="bex5-schedule-fields">
               <label className="form-field"><span>任务名称（可选）</span><input className="form-control" value={scheduled.name} disabled={submitting} placeholder="例如：夜间模型更新" onChange={(event) => setScheduled((value) => ({ ...value, name: event.target.value }))} /></label>
-              <label className="form-field"><span>执行时间（本机时间）</span><input type="datetime-local" className="form-control date-input" value={scheduled.scheduledAt} disabled={submitting} required onChange={(event) => setScheduled((value) => ({ ...value, scheduledAt: event.target.value }))} /></label>
+              <label className="form-field" htmlFor="bex5-schedule-date">
+                <span>执行日期</span>
+                <input id="bex5-schedule-date" type="date" name="date" className="form-control date-input" value={scheduled.date} disabled={submitting} required onChange={(event) => setScheduled((value) => ({ ...value, date: event.target.value }))} />
+              </label>
+              <label className="form-field" htmlFor="bex5-schedule-time">
+                <span>执行时间（本机时间，HH:MM）</span>
+                <ScheduleTimeInput id="bex5-schedule-time" className="form-control" value={scheduled.time} disabled={submitting} onChange={(event) => setScheduled((value) => ({ ...value, time: event.target.value }))} />
+              </label>
             </div>}
             <UpdateForm key={tab} draft={draft} onChange={tab === 'scheduled' ? setScheduled : setImmediate} prefix={`bex5-${tab}`} disabled={submitting || (busy && tab === 'immediate')} />
             <div className="bex5-form-actions">
@@ -360,10 +370,10 @@ export default function BeX5Panel({ active, settingsOpen, onOpenSettings, onClos
         </section>
       </div>
       {settingsOpen && <Modal title="BeX5 设置" icon="bi-gear" onClose={onCloseSettings} footer={<><button className="btn btn-outline-secondary" onClick={onCloseSettings}>关闭</button><button className="btn btn-primary" disabled={saving || busy} onClick={saveConfig}>{saving ? '正在保存…' : '保存 BeX5 配置'}</button></>}>
-        {settingsMessage && <div className={`alert alert-${settingsMessage.type}`} role="alert">{settingsMessage.text}</div>}
+        <div role="alert">{settingsMessage && <p className={`alert alert-${settingsMessage.type}`}>{settingsMessage.text}</p>}</div>
         {busy && <div className="alert alert-info">BeX5 任务执行期间暂不能修改连接配置。</div>}
         <div className="settings-grid">
-          {[['host', '服务器地址', 'text'], ['port', 'SSH 端口', 'number'], ['user', 'SSH 用户名', 'text'], ['password', '密码（留空保留原密码）', 'password']].map(([key, label, type]) => <label className="form-field" key={key}><span>{label}</span><input className="form-control" type={type} value={configDraft[key] ?? ''} disabled={saving || busy} onChange={(event) => setConfigDraft((value) => ({ ...value, [key]: event.target.value }))} autoComplete={key === 'password' ? 'new-password' : undefined} /></label>)}
+          {[['host', '服务器地址', 'text'], ['port', 'SSH 端口', 'number'], ['user', 'SSH 用户名', 'text'], ['password', '密码（留空保留原密码）', 'password']].map(([key, label, type]) => <label className="form-field" key={key}><span>{label}</span><input className="form-control" type={type} data-initial-focus={key === 'host' ? '' : undefined} value={configDraft[key] ?? ''} disabled={saving || busy} onChange={(event) => setConfigDraft((value) => ({ ...value, [key]: event.target.value }))} autoComplete={key === 'password' ? 'new-password' : undefined} /></label>)}
         </div>
         <p className="bex5-help bex5-settings-note">保存后先测试连接。首次连接会在更新页面显示服务器指纹，核对并确认后再次测试；已记录的主机密钥变化时会拒绝连接。</p>
         <button type="button" className="btn btn-outline-primary" disabled={saving || busy || !config.configured} onClick={testConnection}>测试已保存的连接</button>

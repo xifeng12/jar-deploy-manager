@@ -1,4 +1,8 @@
 import os
+import base64
+import re
+import shutil
+import subprocess
 import threading
 import logging
 import time
@@ -17,14 +21,12 @@ from bex5.routes import register_bex5
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.urandom(24)
 app.config["TEMPLATES_AUTO_RELOAD"] = True
+PUBLIC_PORT = int(os.environ.get("DEPLOY_PUBLIC_PORT", "5000"))
 socketio = SocketIO(
     app,
-    cors_allowed_origins=(
-        "http://127.0.0.1:5000",
-        "http://localhost:5000",
-        "http://127.0.0.1:5173",
-        "http://localhost:5173",
-    ),
+    cors_allowed_origins=[f"http://{host}:{port}"
+                          for host in ("127.0.0.1", "localhost")
+                          for port in (PUBLIC_PORT, 5173)],
     async_mode="threading",
 )
 ensure_runtime_directories()
@@ -384,25 +386,49 @@ def restart():
     return _start_operation("restart", deploy_service.restart, valid_items)
 
 
+def local_save_path(value):
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    value = value.strip()
+    if os.name != "nt" and re.match(r"^[A-Za-z]:[\\/]", value):
+        if not shutil.which("wslpath"):
+            raise ValueError("请输入本机的绝对目录路径")
+        try:
+            value = subprocess.check_output(["wslpath", "-a", "-u", value], text=True).rstrip("\n")
+        except (OSError, subprocess.SubprocessError):
+            raise ValueError("无法将 Windows 路径转换为 WSL 路径") from None
+    return os.path.abspath(value)
+
+
 @app.route("/api/browse-dir", methods=["POST"])
 def browse_dir():
-    import subprocess, tempfile
-    script = '''
-import tkinter as tk; from tkinter import filedialog
-root = tk.Tk(); root.withdraw(); root.attributes("-topmost", True)
-print(filedialog.askdirectory(title="选择日志保存目录") or "")
-root.destroy()
-'''
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False, encoding='utf-8') as f:
-        f.write(script)
-        tmpfile = f.name
+    powershell = shutil.which("powershell.exe")
+    if not powershell and shutil.which("wslpath"):
+        powershell = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+    if powershell:
+        script = """
+Add-Type -AssemblyName System.Windows.Forms
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$dialog = [Windows.Forms.FolderBrowserDialog]::new()
+$dialog.Description = '选择日志保存目录'
+try {
+    if ($dialog.ShowDialog() -eq [Windows.Forms.DialogResult]::OK) {
+        [Console]::Write($dialog.SelectedPath)
+    }
+} finally { $dialog.Dispose() }
+"""
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        command = [powershell, "-NoProfile", "-STA", "-EncodedCommand", encoded]
+    else:
+        picker = 'import tkinter as tk; from tkinter import filedialog; ' \
+                 'root = tk.Tk(); root.withdraw(); print(filedialog.askdirectory()); root.destroy()'
+        import sys
+        command = [sys.executable, "-c", picker]
     try:
-        result = subprocess.run(["python", tmpfile], capture_output=True, text=True, timeout=60)
-        folder = result.stdout.strip()
-    finally:
-        try: os.unlink(tmpfile)
-        except: pass
-    return jsonify({"folder": folder})
+        result = subprocess.run(command, capture_output=True, encoding="utf-8", check=True, timeout=120)
+        return jsonify(folder=local_save_path(result.stdout))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return jsonify(error="无法打开目录选择器，请输入保存目录"), 503
 
 
 @app.route("/api/list-log-files", methods=["POST"])
@@ -422,7 +448,10 @@ def download_logs():
     server_ip = data.get("server_ip")
     jar_name = data.get("jar_name")
     filenames = data.get("filenames", [])
-    save_dir = data.get("save_dir")
+    try:
+        save_dir = local_save_path(data.get("save_dir"))
+    except ValueError as error:
+        return jsonify(success=False, error=str(error)), 400
     check_only = data.get("check_only", False)
     mode = data.get("mode", "rename")
 

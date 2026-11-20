@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import BeX5Panel from './BeX5Panel.jsx';
-import { Empty, Modal } from './Ui.jsx';
+import { Empty, Modal, ScheduleTimeInput, ToastContext, ToastStack, normalizeScheduleTime } from './Ui.jsx';
 
 const settingsFields = [
   ['jar_dir', 'JAR包目录', 'text', '/opt/app/jars'],
@@ -34,10 +34,17 @@ function getLogSaveDirKey(jarName) {
 }
 
 async function readActionResult(res) {
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || data.success === false) {
-    throw new Error(data.error || `请求失败 (${res.status})`);
+  const data = await res.json().catch(() => null);
+  if (!res.ok || data?.success === false) {
+    throw new Error(data?.error || `请求失败 (${res.status})`);
   }
+  if (!data || typeof data !== 'object') throw new Error('服务返回了无效的数据');
+  return data;
+}
+
+async function readList(path) {
+  const data = await readActionResult(await fetch(path));
+  if (!Array.isArray(data)) throw new Error('服务返回了无效的列表');
   return data;
 }
 
@@ -74,6 +81,8 @@ export default function App() {
   const [settings, setSettings] = useState({});
   const [settingsError, setSettingsError] = useState('');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSaving, setSettingsSaving] = useState(false);
+  const settingsFormId = useId();
   const [serverModalOpen, setServerModalOpen] = useState(false);
   const [serverDraft, setServerDraft] = useState({ old_ip: '', ip: '', name: '', jars: [] });
   const [manualJarName, setManualJarName] = useState('');
@@ -106,6 +115,7 @@ export default function App() {
   });
   const fileInputRef = useRef(null);
   const logRef = useRef(null);
+  const serverSearchRef = useRef(null);
   const operationIdRef = useRef(null);
   const operationVersionRef = useRef(0);
   const connectionRequestsRef = useRef(new Map());
@@ -113,14 +123,19 @@ export default function App() {
   useEffect(() => {
     document.body.classList.toggle('dark-mode', darkMode);
     localStorage.setItem('darkMode', darkMode ? '1' : '0');
+    // 同步 <meta name="color-scheme">,让原生控件(滚动条/表单控件)跟随主题
+    const saved = localStorage.getItem('darkMode');
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (meta) meta.content = darkMode ? 'dark' : saved === '0' ? 'light' : 'light dark';
   }, [darkMode]);
 
   useEffect(() => {
-    loadSettings();
-    loadJars().then(loadServers);
-    loadLogHistory();
-    loadScheduledTasks();
-    loadOperationStatus().catch((error) => toast(error.message, 'error'));
+    Promise.allSettled([loadSettings(), loadJars(), loadServers(), loadLogHistory(), loadScheduledTasks(), loadOperationStatus()])
+      .then((results) => {
+        if (results.some((result) => result.status === 'rejected')) {
+          toast('部分数据加载失败，请刷新页面重试', 'error');
+        }
+      });
   }, []);
 
   useEffect(() => {
@@ -140,7 +155,7 @@ export default function App() {
       if (!operationIdRef.current || operationIdRef.current === data.operation_id) {
         applyOperationStatus(data);
       }
-      loadLogHistory();
+      loadLogHistory().catch((error) => toast(error.message, 'error'));
       const action = { deploy: '部署', restart: '重启', rollback: '回滚' }[data.operation] || '任务';
       const ending = data.status === 'cancelled' ? '已取消' : data.status === 'failed' ? '失败' : '完成';
       toast(`${action}${ending}：成功 ${data.success || 0}，失败 ${data.fail || 0}，跳过 ${data.skip || 0}`, data.status === 'failed' ? 'error' : data.status === 'cancelled' ? 'warning' : 'success');
@@ -161,10 +176,11 @@ export default function App() {
       addLog(message, data.fail ? 'warning' : 'success');
       toast(message, data.fail ? 'warning' : 'success');
     });
-    socket.on('scheduled_task_created', loadScheduledTasks);
-    socket.on('scheduled_task_started', loadScheduledTasks);
-    socket.on('scheduled_task_done', loadScheduledTasks);
-    socket.on('scheduled_task_cancelled', loadScheduledTasks);
+    const refreshTasks = () => loadScheduledTasks().catch((error) => toast(error.message, 'error'));
+    socket.on('scheduled_task_created', refreshTasks);
+    socket.on('scheduled_task_started', refreshTasks);
+    socket.on('scheduled_task_done', refreshTasks);
+    socket.on('scheduled_task_cancelled', refreshTasks);
     return () => socket.disconnect();
   }, []);
 
@@ -199,40 +215,44 @@ export default function App() {
   }
 
   async function loadSettings() {
-    const data = await fetch('/api/config').then((res) => res.json());
+    const data = await readActionResult(await fetch('/api/config'));
     setSettings(data);
     return data;
   }
 
-  async function saveSettings() {
+  async function saveSettings(event) {
+    event.preventDefault();
     const mode = settings.connection_mode || 'direct';
-    const payload = { ...settings, connection_mode: mode, server_port: settings.server_port || '22', host_key_policy: settings.host_key_policy || 'accept-new' };
-    if (!payload.server_user || (mode === 'jump' && (!payload.jump_host || !payload.jump_user))) {
+    const payload = { ...settings, connection_mode: mode, server_port: settings.server_port || '22', jump_port: settings.jump_port || '22', host_key_policy: settings.host_key_policy || 'accept-new' };
+    if (!payload.server_user?.trim() || (mode === 'jump' && (!payload.jump_host?.trim() || !payload.jump_user?.trim()))) {
       setSettingsError('请填写目标服务器账号；跳板模式还需要跳板机地址和账号');
       return;
     }
-    const res = await fetch('/api/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-    const data = await res.json();
-    if (res.ok && data.success) {
+    setSettingsError('');
+    setSettingsSaving(true);
+    try {
+      await readActionResult(await fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      }));
       setSettingsOpen(false);
       toast('配置保存成功', 'success');
-    } else {
-      setSettingsError(data.error || '配置保存失败');
+    } catch (error) {
+      setSettingsError(error.message);
+    } finally {
+      setSettingsSaving(false);
     }
   }
 
   async function loadServers() {
-    const data = await fetch('/api/servers').then((res) => res.json());
+    const data = await readList('/api/servers');
     setServers(data);
     return data;
   }
 
   async function loadJars() {
-    const data = await fetch('/api/jars').then((res) => res.json());
+    const data = await readList('/api/jars');
     setJars(data);
     const existingJars = new Set(data.map(getJarName));
     setSelectedJars((prev) => new Set([...prev].filter((jar) => existingJars.has(jar))));
@@ -250,31 +270,34 @@ export default function App() {
   }
 
   async function loadLogHistory() {
-    const data = await fetch('/api/deploy/history').then((res) => res.json());
+    const data = await readList('/api/deploy/history');
     setHistory(data);
   }
 
   async function loadScheduledTasks() {
-    const data = await fetch('/api/scheduled-tasks').then((res) => res.json());
+    const data = await readList('/api/scheduled-tasks');
     setScheduledTasks(data);
   }
 
   async function openLogHistory() {
     setLogHistoryOpen(true);
     setLocalLogFiles([]);
-    const data = await fetch('/api/logs').then((res) => res.json());
-    setLocalLogFiles(Array.isArray(data) ? data : []);
+    try {
+      setLocalLogFiles(await readList('/api/logs'));
+    } catch (error) {
+      toast(error.message, 'error');
+    }
   }
 
   async function viewLocalLog(filename) {
-    const data = await fetch(`/api/logs/${encodeURIComponent(filename)}`).then((res) => res.json());
-    if (data.content) {
-      setLogs(data.content.split('\n').map((message) => ({ message, level: 'info' })));
+    try {
+      const data = await readActionResult(await fetch(`/api/logs/${encodeURIComponent(filename)}`));
+      setLogs(data.content ? data.content.split('\n').map((message) => ({ message, level: 'info' })) : []);
       setActiveTab('deploy');
       setLogHistoryOpen(false);
       toast('已加载日志文件', 'success');
-    } else {
-      toast(data.error || '日志读取失败', 'error');
+    } catch (error) {
+      toast(error.message, 'error');
     }
   }
 
@@ -329,12 +352,16 @@ export default function App() {
   }
 
   async function browseLogSaveDir() {
-    const data = await fetch('/api/browse-dir', { method: 'POST' }).then((res) => res.json()).catch(() => ({}));
-    if (data.folder) {
-      setLogSaveDir(data.folder);
-      if (logDownloadInfo?.jarName) {
-        localStorage.setItem(getLogSaveDirKey(logDownloadInfo.jarName), data.folder);
+    try {
+      const data = await readActionResult(await fetch('/api/browse-dir', { method: 'POST' }));
+      if (data.folder) {
+        setLogSaveDir(data.folder);
+        if (logDownloadInfo?.jarName) {
+          localStorage.setItem(getLogSaveDirKey(logDownloadInfo.jarName), data.folder);
+        }
       }
+    } catch (error) {
+      toast(error.message, 'error');
     }
   }
 
@@ -459,7 +486,7 @@ export default function App() {
 
   function openScheduledTab() {
     setActiveTab('scheduled');
-    loadScheduledTasks();
+    loadScheduledTasks().catch((error) => toast(error.message, 'error'));
     if (!scheduleDraft.servers.length && !scheduleDraft.jars.length && jars.length) {
       applyJarLinkage(jars.map((jar) => jar.name), servers, false);
     }
@@ -624,9 +651,14 @@ export default function App() {
     await Promise.all(Array.from({ length: concurrency }, uploadWorker));
     setUploading(false);
     setUploadText('');
-    await loadJars();
-    const nextServers = await loadServers();
-    const linkedServers = applyJarLinkage(uploadedNames, nextServers);
+    let linkedServers;
+    try {
+      await loadJars();
+      linkedServers = applyJarLinkage(uploadedNames, await loadServers());
+    } catch (error) {
+      toast(`已上传 ${uploaded} 个 JAR，刷新列表失败：${error.message}`, 'warning');
+      return;
+    }
     const suffix = linkedServers ? `，已自动关联 ${linkedServers} 台服务器` : '，暂无匹配服务器配置';
     toast(failed ? `上传成功 ${uploaded} 个，失败 ${failed} 个${suffix}` : `上传了 ${uploaded} 个JAR包${suffix}`, failed ? 'warning' : 'success');
   }
@@ -651,7 +683,7 @@ export default function App() {
       }
     }
 
-    await loadJars();
+    await loadJars().catch((error) => toast(error.message, 'error'));
     if (deletedNames.length) {
       const deletedSet = new Set(deletedNames);
       setSelectedJars((prev) => new Set([...prev].filter((jar) => !deletedSet.has(jar))));
@@ -743,7 +775,7 @@ export default function App() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ip: serverDraft.ip.trim() })
-    }).then((res) => res.json());
+    }).then(readActionResult).catch((error) => ({ error: error.message }));
     if (!data.success) {
       toast(data.error || '获取失败', 'error');
       return;
@@ -776,17 +808,17 @@ export default function App() {
       name: serverDraft.name.trim()
     };
     const method = serverDraft.old_ip ? 'PUT' : 'POST';
-    const data = await fetch('/api/servers', {
-      method,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    }).then((res) => res.json());
-    if (data.success) {
+    try {
+      await readActionResult(await fetch('/api/servers', {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      }));
       setServerModalOpen(false);
       await loadServers();
       toast('保存成功', 'success');
-    } else {
-      toast(data.error || '保存失败', 'error');
+    } catch (error) {
+      toast(error.message, 'error');
     }
   }
 
@@ -800,13 +832,12 @@ export default function App() {
       });
       await readActionResult(res);
     } catch (error) {
-      await loadServers();
       toast(error.message || '删除失败', 'error');
       return;
     }
     setServerModalOpen(false);
-    await loadServers();
     toast('删除成功', 'success');
+    await loadServers().catch((error) => toast(error.message, 'error'));
   }
 
   function setScheduleServers(values) {
@@ -824,35 +855,40 @@ export default function App() {
       toast('请先上传JAR包以自动关联定时任务', 'warning');
       return;
     }
-    if (!scheduleDraft.date || !/^\d{1,2}:\d{2}$/.test(scheduleDraft.time)) {
-      toast('请选择日期并输入 HH:MM 时间', 'warning');
+    const time = normalizeScheduleTime(scheduleDraft.time);
+    if (!scheduleDraft.date || !time) {
+      toast('请选择日期，并输入有效时间，如 09:30', 'warning');
       return;
     }
-    const data = await fetch('/api/scheduled-tasks', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        type: scheduleDraft.type,
-        name: scheduleDraft.name,
-        servers: taskServers,
-        jars: taskJars,
-        scheduled_at: `${scheduleDraft.date}T${scheduleDraft.time}:00`
-      })
-    }).then((res) => res.json());
-    if (data.success) {
+    try {
+      await readActionResult(await fetch('/api/scheduled-tasks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: scheduleDraft.type,
+          name: scheduleDraft.name,
+          servers: taskServers,
+          jars: taskJars,
+          scheduled_at: `${scheduleDraft.date}T${time}:00`
+        })
+      }));
       setScheduleDraft((draft) => ({ ...draft, name: '', date: '', time: '' }));
-      await loadScheduledTasks();
       toast('定时任务创建成功', 'success');
-    } else {
-      toast(data.error || '创建失败', 'error');
+      await loadScheduledTasks();
+    } catch (error) {
+      toast(error.message, 'error');
     }
   }
 
   async function deleteScheduledTask(taskId) {
     if (!confirm('确定删除或取消此定时任务？')) return;
-    const data = await fetch(`/api/scheduled-tasks/${taskId}`, { method: 'DELETE' }).then((res) => res.json());
-    toast(data.success ? '任务已更新' : (data.error || '操作失败'), data.success ? 'success' : 'error');
-    await loadScheduledTasks();
+    try {
+      await readActionResult(await fetch(`/api/scheduled-tasks/${encodeURIComponent(taskId)}`, { method: 'DELETE' }));
+      toast('任务已更新', 'success');
+      await loadScheduledTasks();
+    } catch (error) {
+      toast(error.message, 'error');
+    }
   }
 
   const visibleServers = filteredServers();
@@ -873,12 +909,12 @@ export default function App() {
   const availableScriptOptions = Array.from(new Set([...scriptOptions, ...unmatchedScripts])).sort();
   const pendingScheduled = scheduledTasks.filter((task) => task.status === 'pending').length;
 
-  return (
+  const content = (
     <div className="deployment-app">
       <nav className="navbar navbar-expand-lg navbar-dark deployment-navbar">
         <div className="container">
-          <div className="d-flex align-items-center">
-            <i className="bi bi-rocket-takeoff me-2" />
+          <div className="d-flex align-items-center navbar-brand-group">
+            <span className="brand-icon-badge" aria-hidden="true"><i className="bi bi-rocket-takeoff" /></span>
             <span className="navbar-brand mb-0 h1">部署管理平台</span>
           </div>
           <div className="workspace-nav" aria-label="功能区切换">
@@ -886,10 +922,17 @@ export default function App() {
             <button type="button" aria-pressed={activeWorkspace === 'bex5'} className={activeWorkspace === 'bex5' ? 'active' : ''} onClick={() => { setBex5Visited(true); setActiveWorkspace('bex5'); }}><i className="bi bi-window" aria-hidden="true" /> BeX5 更新</button>
           </div>
           <div className="d-flex align-items-center gap-2">
-            <button id="darkModeToggle" onClick={() => setDarkMode((value) => !value)} title="切换深色模式">
-              <i className={`bi ${darkMode ? 'bi-sun' : 'bi-moon-stars'}`} />
+            <button id="darkModeToggle" aria-label="深色模式" aria-pressed={darkMode} onClick={() => setDarkMode((value) => !value)} title="切换深色模式">
+              <i className={`bi ${darkMode ? 'bi-sun' : 'bi-moon-stars'}`} aria-hidden="true" />
             </button>
-            <button className="btn btn-sm nav-ghost-btn" onClick={() => activeWorkspace === 'jar' ? setSettingsOpen(true) : setBex5SettingsOpen(true)}>
+            <button className="btn btn-sm nav-ghost-btn" onClick={() => {
+              if (activeWorkspace === 'jar') {
+                setSettingsError('');
+                setSettingsOpen(true);
+              } else {
+                setBex5SettingsOpen(true);
+              }
+            }}>
               <i className="bi bi-gear" aria-hidden="true" /> {activeWorkspace === 'jar' ? 'JAR 设置' : 'BeX5 设置'}
             </button>
           </div>
@@ -910,8 +953,11 @@ export default function App() {
               <div className="card-body">
                 <div className="server-search-wrap">
                   <i className="bi bi-search server-search-icon" />
-                  <input className="server-search-input" value={serverSearch} onChange={(e) => setServerSearch(e.target.value)} placeholder="搜索 名称 / IP / JAR / 脚本..." />
-                  {serverSearch && <i className="bi bi-x-lg server-search-clear" onClick={() => setServerSearch('')} />}
+                  <input className="server-search-input" ref={serverSearchRef} aria-label="搜索服务器" value={serverSearch} onChange={(e) => setServerSearch(e.target.value)} placeholder="搜索 名称 / IP / JAR / 脚本..." />
+                  {serverSearch && <button type="button" className="server-search-clear" aria-label="清空搜索" onClick={() => {
+                    setServerSearch('');
+                    serverSearchRef.current.focus();
+                  }}><i className="bi bi-x-lg" aria-hidden="true" /></button>}
                 </div>
                 <div className="scroll-pane server-pane">
                   {visibleServers.length === 0 ? <Empty icon="bi-hdd-network" text="暂无服务器，请点击添加" /> : visibleServers.map((server) => (
@@ -959,7 +1005,7 @@ export default function App() {
             <section className="card mb-4">
               <div className="card-header jar-list-header d-flex justify-content-between align-items-center">
                 <span><span className="section-icon jar"><i className="bi bi-box-seam" /></span>JAR包列表 <span className="section-count">{jars.length}个</span></span>
-                <div className="d-flex align-items-center gap-2">
+                <div className="d-flex align-items-center gap-1 jar-header-actions">
                   {uploading && <span className="upload-progress"><span className="spinner-border text-primary" />{uploadText || '上传中...'}</span>}
                   <button type="button" className="btn btn-sm btn-outline-secondary" disabled={!jars.length} onClick={toggleAllJars}>{allJarsSelected ? '取消全选' : '全选'}</button>
                   <button type="button" className="btn btn-sm btn-outline-danger" disabled={!selectedJarNames.length} onClick={deleteSelectedJars}><i className="bi bi-trash3" /> 删除选中{selectedJarNames.length ? `(${selectedJarNames.length})` : ''}</button>
@@ -992,26 +1038,26 @@ export default function App() {
 
           <section className="right-col">
             <div className="card mb-4">
-              <div className="card-header d-flex justify-content-between align-items-center p-0">
-                <ul className="nav nav-tabs card-header-tabs px-3" role="tablist">
+              <div className="card-header panel-tabs-header d-flex justify-content-between align-items-center p-0">
+                <ul className="nav nav-tabs card-header-tabs px-3">
                   <TabButton id="deploy" activeTab={activeTab} setActiveTab={setActiveTab} icon="bi-play-circle" label="部署控制" />
                   <TabButton id="history" activeTab={activeTab} setActiveTab={setActiveTab} icon="bi-clock-history" label="历史记录" />
                   <TabButton id="scheduled" activeTab={activeTab} setActiveTab={setActiveTab} icon="bi-calendar-check" label="定时任务" badge={pendingScheduled} onClick={openScheduledTab} />
                 </ul>
-                {busy && <div className="progress active-progress me-3"><div className="progress-bar active" /></div>}
+                <span className="operation-progress me-3" role="status">{busy && <><span className="spinner-border spinner-border-sm" aria-hidden="true" />任务执行中</>}</span>
               </div>
 
               {activeTab === 'deploy' && (
-                <div>
+                <div className="tab-panel deploy-panel">
                   <div className="log-header">
                     <span><i className="bi bi-terminal me-1" />部署日志</span>
                     <div className="log-header-actions">
                       <button className="btn btn-sm py-0 px-2 log-clear" onClick={openLogHistory} title="查看本地日志"><i className="bi bi-clock-history me-1" />历史</button>
-                      <button className="btn btn-sm py-0 px-2 log-clear" onClick={() => setLogs([])} title="清空日志"><i className="bi bi-trash3" /></button>
+                      <button className="btn btn-sm py-0 px-2 log-clear" onClick={() => setLogs([])} title="清空日志" aria-label="清空日志"><i className="bi bi-trash3" /></button>
                     </div>
                   </div>
                   <div className="log-container" ref={logRef}>
-                    {logs.length === 0 ? <Empty icon="bi-terminal" text="等待部署..." /> : logs.map((log, index) => <div key={index} className={`log-entry log-${log.level}`}>{log.message}</div>)}
+                    {logs.every((log) => log.empty) ? <Empty icon="bi-terminal" text="等待部署..." /> : logs.map((log, index) => <div key={index} className={`log-entry log-${log.level}`}>{log.message}</div>)}
                   </div>
                   <div className="card-body deploy-actions">
                     <span className="selected-info">{selectedInfo}</span>
@@ -1025,18 +1071,24 @@ export default function App() {
               )}
 
               {activeTab === 'history' && (
-                <div className="card-body scroll-pane history-pane">
-                  {!history.length ? <Empty icon="bi-clock-history" text="暂无历史记录" /> : history.slice(0, 30).map((row) => (
-                    <div className="list-group-item" key={row.id || row.created_at}>
-                      <div className="d-flex justify-content-between align-items-center">
-                        <strong className={['done', 'restart', 'completed'].includes(String(row.status || '').split(':').pop()) ? 'text-success' : 'text-danger'}>{row.status}</strong>
-                        <small className="text-muted">{row.created_at || ''}</small>
+                <div className="card-body scroll-pane history-pane tab-panel">
+                  {!history.length ? <Empty icon="bi-clock-history" text="暂无历史记录" /> : history.slice(0, 30).map((row) => {
+                    const isOk = ['done', 'restart', 'completed'].includes(String(row.status || '').split(':').pop());
+                    return (
+                      <div className={`list-group-item history-card ${isOk ? 'is-ok' : 'is-fail'}`} key={row.id || row.created_at}>
+                        <div className="d-flex justify-content-between align-items-center mb-1">
+                          <strong className={isOk ? 'text-success' : 'text-danger'}>
+                            <i className={`bi ${isOk ? 'bi-check-circle-fill' : 'bi-x-circle-fill'} me-1`} aria-hidden="true" />
+                            {row.status}
+                          </strong>
+                          <small className="text-muted">{row.created_at || ''}</small>
+                        </div>
+                        <div className="small text-muted">服务器: {(row.servers || []).join(', ') || '-'}</div>
+                        <div className="small text-muted">JAR: {(row.jars || []).join(', ') || '-'}</div>
+                        <div className="small history-summary">成功 {row.success_count}，失败 {row.fail_count}，耗时 {row.duration_seconds || 0}s</div>
                       </div>
-                      <div className="small text-muted">服务器: {(row.servers || []).join(', ') || '-'}</div>
-                      <div className="small text-muted">JAR: {(row.jars || []).join(', ') || '-'}</div>
-                      <div className="small">成功 {row.success_count}，失败 {row.fail_count}，耗时 {row.duration_seconds || 0}s</div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 
@@ -1063,25 +1115,27 @@ export default function App() {
           title="JAR 设置"
           icon="bi-gear"
           onClose={() => setSettingsOpen(false)}
-          footer={<><button className="btn btn-outline-secondary" onClick={() => setSettingsOpen(false)}>取消</button><button className="btn btn-primary" onClick={saveSettings}>保存配置</button></>}
+          footer={<><button className="btn btn-outline-secondary" onClick={() => setSettingsOpen(false)}>取消</button><button className="btn btn-primary" type="submit" form={settingsFormId} disabled={settingsSaving}>{settingsSaving ? '正在保存…' : '保存配置'}</button></>}
         >
-          {settingsError && <div className="alert alert-danger py-2">{settingsError}</div>}
-          <div className="settings-grid">
-            <label className="form-field"><span>连接方式</span><select className="form-select" value={settings.connection_mode || 'direct'} onChange={(e) => setSettings((data) => ({ ...data, connection_mode: e.target.value }))}><option value="direct">直连</option><option value="jump">单级跳板</option></select></label>
-            <label className="form-field"><span>目标服务器端口</span><input className="form-control" type="number" value={settings.server_port || '22'} onChange={(e) => setSettings((data) => ({ ...data, server_port: e.target.value }))} /></label>
-            <label className="form-field"><span>主机密钥策略</span><select className="form-select" value={settings.host_key_policy || 'accept-new'} onChange={(e) => setSettings((data) => ({ ...data, host_key_policy: e.target.value }))}><option value="accept-new">首次接受并记录</option><option value="strict">仅已知主机</option></select></label>
-          </div>
-          {settings.connection_mode === 'jump' && <div className="settings-grid"><label className="form-field"><span>跳板机地址</span><input className="form-control" value={settings.jump_host || ''} onChange={(e) => setSettings((data) => ({ ...data, jump_host: e.target.value }))} /></label><label className="form-field"><span>跳板机端口</span><input className="form-control" type="number" value={settings.jump_port || '22'} onChange={(e) => setSettings((data) => ({ ...data, jump_port: e.target.value }))} /></label></div>}
-          <AuthFields prefix="server" title="目标服务器认证" settings={settings} setSettings={setSettings} />
-          {settings.connection_mode === 'jump' && <AuthFields prefix="jump" title="跳板机认证" settings={settings} setSettings={setSettings} />}
-          <div className="settings-grid">
-            {settingsFields.map(([key, label, type, placeholder]) => (
-              <label className="form-field" key={key}>
-                <span>{label}</span>
-                <input className="form-control" type={type} placeholder={placeholder} value={settings[key] || ''} onChange={(e) => setSettings((data) => ({ ...data, [key]: e.target.value }))} />
-              </label>
-            ))}
-          </div>
+          <div role="alert">{settingsError && <p className="alert alert-danger py-2">{settingsError}</p>}</div>
+          <form id={settingsFormId} onSubmit={saveSettings}>
+            <div className="settings-grid">
+              <label className="form-field"><span>连接方式</span><select className="form-select" data-initial-focus value={settings.connection_mode || 'direct'} onChange={(e) => setSettings((data) => ({ ...data, connection_mode: e.target.value }))}><option value="direct">直连</option><option value="jump">单级跳板</option></select></label>
+              <label className="form-field"><span>目标服务器端口</span><input className="form-control" type="number" min="1" max="65535" value={settings.server_port ?? '22'} onChange={(e) => setSettings((data) => ({ ...data, server_port: e.target.value }))} /></label>
+              <label className="form-field"><span>主机密钥策略</span><select className="form-select" value={settings.host_key_policy || 'accept-new'} onChange={(e) => setSettings((data) => ({ ...data, host_key_policy: e.target.value }))}><option value="accept-new">首次接受并记录</option><option value="strict">仅已知主机</option></select></label>
+            </div>
+            {settings.connection_mode === 'jump' && <div className="settings-grid"><label className="form-field"><span>跳板机地址</span><input className="form-control" value={settings.jump_host || ''} onChange={(e) => setSettings((data) => ({ ...data, jump_host: e.target.value }))} /></label><label className="form-field"><span>跳板机端口</span><input className="form-control" type="number" min="1" max="65535" value={settings.jump_port ?? '22'} onChange={(e) => setSettings((data) => ({ ...data, jump_port: e.target.value }))} /></label></div>}
+            <AuthFields prefix="server" title="目标服务器认证" settings={settings} setSettings={setSettings} />
+            {settings.connection_mode === 'jump' && <AuthFields prefix="jump" title="跳板机认证" settings={settings} setSettings={setSettings} />}
+            <div className="settings-grid">
+              {settingsFields.map(([key, label, type, placeholder]) => (
+                <label className="form-field" key={key}>
+                  <span>{label}</span>
+                  <input className="form-control" type={type} placeholder={placeholder} value={settings[key] || ''} onChange={(e) => setSettings((data) => ({ ...data, [key]: e.target.value }))} />
+                </label>
+              ))}
+            </div>
+          </form>
         </Modal>
       )}
 
@@ -1092,14 +1146,16 @@ export default function App() {
           onClose={() => setServerModalOpen(false)}
           footer={<><button className="btn btn-danger me-auto" style={{ display: serverDraft.old_ip ? '' : 'none' }} onClick={() => deleteServerByIp(serverDraft.old_ip)}>删除</button><button className="btn btn-outline-secondary" onClick={() => setServerModalOpen(false)}>取消</button><button className="btn btn-primary" onClick={saveServer}>保存</button></>}
         >
-          <label className="form-field mb-3">
-            <span>服务器名称/用途</span>
-            <input className="form-control" value={serverDraft.name} onChange={(e) => setServerDraft((draft) => ({ ...draft, name: e.target.value }))} placeholder="例如：GIS服务 / 查询服务 / 批处理服务" />
-          </label>
-          <label className="form-field mb-3">
-            <span>服务器IP</span>
-            <input className="form-control" value={serverDraft.ip} onChange={(e) => setServerDraft((draft) => ({ ...draft, ip: e.target.value }))} placeholder="10.0.0.2" />
-          </label>
+          <div className="settings-grid mb-3">
+            <label className="form-field">
+              <span>服务器名称/用途</span>
+              <input className="form-control" value={serverDraft.name} onChange={(e) => setServerDraft((draft) => ({ ...draft, name: e.target.value }))} placeholder="例如：GIS服务 / 查询服务 / 批处理服务" />
+            </label>
+            <label className="form-field">
+              <span>服务器IP</span>
+              <input className="form-control" data-initial-focus value={serverDraft.ip} onChange={(e) => setServerDraft((draft) => ({ ...draft, ip: e.target.value }))} placeholder="10.0.0.2" />
+            </label>
+          </div>
           <div className="jar-config-toolbar">
             <div className="uploaded-jar-strip">
               {jars.length ? jars.map((jar) => (
@@ -1109,9 +1165,14 @@ export default function App() {
             <div className="jar-add-row">
               <input
                 className="form-control form-control-sm"
+                aria-label="JAR 包名"
                 value={manualJarName}
                 onChange={(e) => setManualJarName(e.target.value)}
-                onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addServerJar(manualJarName); } }}
+                onKeyDown={(e) => {
+                  if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+                  e.preventDefault();
+                  addServerJar(manualJarName);
+                }}
                 placeholder="输入JAR包名后回车添加"
               />
               <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => addServerJar(manualJarName)}>添加</button>
@@ -1175,11 +1236,10 @@ export default function App() {
         />
       )}
 
-      <div className="toast-stack">
-        {toasts.map((item) => <div className={`react-toast toast-${item.type}`} key={item.id}>{item.message}</div>)}
-      </div>
+      {!(settingsOpen || bex5SettingsOpen || serverModalOpen || logHistoryOpen || logDownloadOpen) && <ToastStack />}
     </div>
   );
+  return <ToastContext.Provider value={toasts}>{content}</ToastContext.Provider>;
 }
 
 function ActionIcon({ type, icon, title, onClick }) {
@@ -1189,7 +1249,7 @@ function ActionIcon({ type, icon, title, onClick }) {
 function TabButton({ id, activeTab, setActiveTab, icon, label, badge, onClick }) {
   return (
     <li className="nav-item">
-      <button className={`nav-link ${activeTab === id ? 'active' : ''}`} onClick={() => { setActiveTab(id); onClick?.(); }}>
+      <button className={`nav-link ${activeTab === id ? 'active' : ''}`} aria-pressed={activeTab === id} onClick={() => { setActiveTab(id); onClick?.(); }}>
         <i className={`bi ${icon} me-1`} />{label}
         {!!badge && <span className="badge bg-warning text-dark ms-1">{badge}</span>}
       </button>
@@ -1218,6 +1278,7 @@ function LocalLogHistoryModal({ files, viewLocalLog, onClose }) {
 }
 
 function LogDownloadModal({ info, files, selected, saveDir, loading, downloading, conflicts, setSaveDir, toggleFile, selectAll, clearSelection, browseDir, startDownload, confirmDownload, onClose }) {
+  const saveDirectoryId = useId();
   const totalSize = files.reduce((sum, file) => sum + Number(file.size || 0), 0);
   return (
     <Modal
@@ -1256,9 +1317,9 @@ function LogDownloadModal({ info, files, selected, saveDir, loading, downloading
         ))}
       </div>
       <div className="input-group mt-3">
-        <span className="input-group-text">保存到</span>
-        <input className="form-control" value={saveDir} onChange={(e) => setSaveDir(e.target.value)} placeholder="输入或选择保存目录路径" />
-        <button className="btn btn-outline-secondary" type="button" onClick={browseDir}><i className="bi bi-folder2-open" /></button>
+        <label className="input-group-text" htmlFor={saveDirectoryId}>保存到</label>
+        <input className="form-control" id={saveDirectoryId} value={saveDir} onChange={(e) => setSaveDir(e.target.value)} placeholder="输入或选择保存目录路径" />
+        <button className="btn btn-outline-secondary" type="button" aria-label="选择保存目录" onClick={browseDir}><i className="bi bi-folder2-open" /></button>
       </div>
       {!!conflicts.length && (
         <div className="log-conflict-panel mt-3">
@@ -1283,28 +1344,28 @@ function ScheduledPanel({ draft, setDraft, serverOptions, setScheduleServers, cr
   const typeMap = { deploy: '部署', restart: '重启' };
 
   return (
-    <div>
+    <div className="tab-panel scheduled-panel">
       <div className="card-body scheduled-form">
         <div className="schedule-toolbar">
           <div className="schedule-type">
             <label><input type="radio" name="scheduleType" checked={draft.type === 'deploy'} onChange={() => setDraft((data) => ({ ...data, type: 'deploy' }))} />部署更新</label>
             <label><input type="radio" name="scheduleType" checked={draft.type === 'restart'} onChange={() => setDraft((data) => ({ ...data, type: 'restart' }))} />仅重启</label>
           </div>
-          <input className="form-control form-control-sm" value={draft.name} onChange={(e) => setDraft((data) => ({ ...data, name: e.target.value }))} placeholder="任务名称（可选）" />
-          <input type="date" className="form-control form-control-sm date-input" value={draft.date} onChange={(e) => setDraft((data) => ({ ...data, date: e.target.value }))} />
-          <input className="form-control form-control-sm time-input" value={draft.time} onChange={(e) => setDraft((data) => ({ ...data, time: e.target.value }))} placeholder="02:00" maxLength={5} />
+          <input className="form-control form-control-sm" aria-label="任务名称（可选）" value={draft.name} onChange={(e) => setDraft((data) => ({ ...data, name: e.target.value }))} placeholder="任务名称（可选）" />
+          <input type="date" className="form-control form-control-sm date-input" aria-label="执行日期" value={draft.date} onChange={(e) => setDraft((data) => ({ ...data, date: e.target.value }))} />
+          <ScheduleTimeInput className="form-control form-control-sm time-input" aria-label="执行时间（HH:MM）" value={draft.time} onChange={(e) => setDraft((data) => ({ ...data, time: e.target.value }))} />
           <button className="btn btn-sm btn-primary" onClick={createScheduledTask}><i className="bi bi-plus-lg" /> 创建任务</button>
         </div>
         <div className="row g-2">
           <div className="col-md-6">
-            <label className="form-label small mb-1">目标服务器</label>
-            <select className="form-select form-select-sm schedule-multi-select" multiple value={draft.servers} onChange={(e) => setScheduleServers(Array.from(e.target.selectedOptions).map((opt) => opt.value))}>
+            <label className="form-label small mb-1" htmlFor="schedule-targets">目标服务器</label>
+            <select id="schedule-targets" className="form-select form-select-sm schedule-multi-select" multiple value={draft.servers} onChange={(e) => setScheduleServers(Array.from(e.target.selectedOptions).map((opt) => opt.value))}>
               {serverOptions.map((server) => <option key={server.ip} value={server.ip}>{server.ip} ({(server.jars || []).length}个JAR)</option>)}
             </select>
           </div>
           <div className="col-md-6">
-            <label className="form-label small mb-1">JAR包</label>
-            <select className="form-select form-select-sm schedule-multi-select schedule-jar-select" multiple size={10} value={draft.jars} disabled title="JAR包由上传自动关联，不能手动选择">
+            <label className="form-label small mb-1" htmlFor="schedule-jars">JAR包</label>
+            <select id="schedule-jars" className="form-select form-select-sm schedule-multi-select schedule-jar-select" multiple size={10} value={draft.jars} disabled title="JAR包由上传自动关联，不能手动选择">
               {draft.jars.length
                 ? draft.jars.map((jar) => <option key={jar} value={jar}>{jar}</option>)
                 : <option value="">上传JAR后自动关联</option>}
@@ -1320,7 +1381,7 @@ function ScheduledPanel({ draft, setDraft, serverOptions, setScheduleServers, cr
           return (
             <div className="scheduled-row" key={task.id}>
               <strong>{task.name}</strong>
-              <span className="badge bg-light text-dark border">{typeMap[task.type] || task.type}</span>
+              <span className="badge schedule-type-badge">{typeMap[task.type] || task.type}</span>
               <span className="small text-muted">{(task.servers || []).join(', ')}</span>
               <span className="small text-muted">{(task.jars || []).length}个JAR</span>
               <span className="small">{time}</span>

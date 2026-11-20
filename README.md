@@ -1,6 +1,13 @@
 # 部署管理平台（JAR + BeX5）
 
-本地 Windows 部署工具，通过同一个 Flask/React 应用提供“JAR 后端”和“BeX5 更新”两个功能区。启动后自动打开 `http://127.0.0.1:5000`；各功能区的配置、日志、取消信号和定时任务独立。
+本地部署工具，提供“JAR 后端”和“BeX5 更新”两个功能区。WSL 版默认监听 `http://127.0.0.1:5000`，各功能区的配置、日志、取消信号和定时任务独立。
+
+## 启动 WSL 版
+
+- Windows 双击 `F:\agent2\projects\deploy\start.bat`。脚本启动 Ubuntu-24.04 中的 `/home/deploy/start.sh` 并打开浏览器。
+- WSL 中运行 `cd /home/deploy && ./start.sh`。按 Ctrl+C 结束服务。
+- WSL 版由 Rust（Axum）提供 HTTP 入口、静态资源、服务器登记、JAR 文件管理、本地日志和部署历史。SSH、JAR 部署与回滚、BeX5、定时任务和 Socket.IO 由同一进程树内的 Python 服务处理。
+- `DEPLOY_HOME` 指定运行数据目录，默认使用项目目录。`DEPLOY_PORT` 可更改本机端口。复制现有运行数据时，同时复制 `data/.config-key`，它用于解密 WSL 凭据。
 
 ## Windows 便携版
 
@@ -14,9 +21,9 @@
 
 主机密钥策略默认“首次接受并记录”：首次连接写入应用 `known_hosts`，后续变化会被拒绝；“仅已知主机”只接受系统或应用 `known_hosts` 中已有的主机密钥。
 
-Windows 密码和私钥口令用 DPAPI 加密。其他系统需要提供 Fernet 格式的 `DEPLOY_CONFIG_KEY`；缺少该密钥时应用拒绝保存秘密配置。
+Windows 便携版使用 DPAPI 加密密码和私钥口令。WSL 启动脚本从 `data/.config-key` 加载 Fernet 密钥，也可通过 `DEPLOY_CONFIG_KEY` 显式提供同一密钥。新运行目录首次启动时会生成密钥。
 
-DPAPI 凭据不能直接迁移到其他 Windows 用户或计算机；提示无法解密时，请在当前用户下重新保存密码/私钥口令，不要将此错误当作网络超时。
+从 Windows 迁移已有数据时，先把 SQLite 一致性备份和 BeX5 配置复制到 WSL，再在原 Windows 用户的 WSL 中运行 `.venv/bin/python scripts/migrate_windows_credentials.py`。脚本将 WSL 副本中的 DPAPI 凭据转换为 Fernet。如果原 Windows 用户无法解密相应凭据，请在 WSL 应用的设置页重新保存。
 
 ## 部署安全边界
 
@@ -39,24 +46,30 @@ DPAPI 凭据不能直接迁移到其他 Windows 用户或计算机；提示无�
 
 BeX5 配置、上传文件、任务文件分别位于 `DEPLOY_HOME/data/bex5/settings.json`、`DEPLOY_HOME/data/bex5/uploads/`、`DEPLOY_HOME/data/bex5/scheduled_tasks.json`，日志位于 `DEPLOY_HOME/logs/bex5/`。JAR 的原有数据位置保持不变。BeX5 接口统一为 `/api/bex5`，实时事件使用 `/bex5` Socket.IO 命名空间，只允许本机访问和主应用的来源端口。
 
-## 从源码运行
+## 在 WSL 构建
 
-```powershell
-python -m pip install -r requirements.txt
+安装 Python 3.12、Node.js 及 Rust 工具链后运行以下命令。
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
 npm ci
 npm run build
-python app.py
+cargo build --release --locked
+./start.sh
 ```
 
 ## 开发验证
 
-```powershell
-python -m pytest -q
+```bash
+.venv/bin/python -m pip install pytest playwright
+.venv/bin/python -m pytest -q
+cargo test --locked
 npm run build
 ```
 
-本仓库不包含运行数据、JAR、日志、私钥、密码或容器配置。
+`data/`、`jars/`、`logs/` 和 `known_hosts` 是本地运行数据。
 
 测试使用临时 `DEPLOY_HOME` 和模拟 SSH，不会访问实际部署服务器。`scripts/check_jar_selection.py`、`scripts/check_health_ui.py`、`scripts/check_bex5_ui.py` 可在已安装 Python Playwright/Chromium 的开发环境中检查构建后的界面；它们拦截所有请求，不启动真实部署。`scripts/check_bex5_http.py` 在临时运行目录启动本机随机端口，验证真实 HTTP、Socket.IO 命名空间隔离及取消流程，部署引擎使用模拟实现。
 
-现有 `app.py` 与 PyInstaller 打包入口继续使用，静态资源仍由 `static/` 整体收集。新增 `bex5` 模块通过正常 Python 导入纳入分析，`requests` 已加入依赖。本次源码集成未重新发布便携 EXE；已有旧版 ZIP 不包含这些新功能。
+Windows 便携版项目的 PyInstaller 入口为 `app.py`，打包脚本位于 `scripts/build_windows.ps1`。

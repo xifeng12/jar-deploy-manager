@@ -1,6 +1,7 @@
 import atexit
 import ipaddress
 import json
+import os
 import posixpath
 import uuid
 import zipfile
@@ -33,7 +34,7 @@ def allowed_origin(origin):
     try:
         parsed = urlsplit(origin)
         return (parsed.scheme == "http" and is_loopback(parsed.hostname)
-                and parsed.port in (5000, 5173) and not parsed.username and not parsed.password)
+                and parsed.port in (int(os.environ.get("DEPLOY_PUBLIC_PORT", "5000")), 5173) and not parsed.username and not parsed.password)
     except ValueError:
         return False
 

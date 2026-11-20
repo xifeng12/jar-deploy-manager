@@ -1,11 +1,12 @@
 @echo off
-title Deployment Manager (JAR + BeX5)
-echo ===================================
-echo   Deployment Manager (JAR + BeX5)
-echo   http://localhost:5000
-echo   Press Ctrl+C to stop
-echo ===================================
-echo.
-cd /d "%~dp0"
-python app.py
-pause
+setlocal
+title Deployment Manager - WSL
+set "BROWSER=--open-browser"
+if /I "%~1"=="--no-browser" set "BROWSER="
+"%SystemRoot%\System32\wsl.exe" --distribution Ubuntu-24.04 --cd /home/deploy --exec /home/deploy/start.sh %BROWSER%
+set "RESULT=%ERRORLEVEL%"
+if not "%RESULT%"=="0" (
+    echo Deployment Manager stopped with exit code %RESULT%.
+    if /I not "%~1"=="--no-browser" pause
+)
+exit /b %RESULT%

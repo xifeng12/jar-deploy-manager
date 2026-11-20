@@ -18,6 +18,7 @@ def main():
     state = {'instance_id': 'initial-server', 'status': 'idle', 'operation_id': None, 'revision': 0, 'logs': []}
     config = {'host': '192.0.2.20', 'port': 22, 'user': 'operator', 'password': '********', 'configured': True}
     tasks, submissions, imports, errors, captures, confirmations = [], [], [], [], [], []
+    submission_bodies = []
     accept_dialogs = True
     host_key = {'hostname': '192.0.2.20', 'algorithm': 'ssh-ed25519', 'fingerprint': 'SHA256:abcdefghijklmnopqrstuvwxyz0123456789abcdefghi'}
     modes = {1: '仅前端', 2: '仅模型', 3: '前端 + 模型', 4: '单文件'}
@@ -53,6 +54,7 @@ def main():
             body = request.post_data_buffer
             mode = 4 if b'name="files"' in body else (1 if b'name="dist_zip"' in body else 0) + (2 if b'name="model_zip"' in body else 0)
             submissions.append((path, mode))
+            submission_bodies.append(body)
             if path.endswith('scheduled-tasks'):
                 tasks.append({'id': str(len(tasks) + 1), 'name': '夜间模型更新', 'mode': mode, 'scheduled_at': '2099-10-13T02:00:00', 'status': 'pending'})
                 code, data = 201, {'success': True, 'task_id': tasks[-1]['id']}
@@ -185,16 +187,55 @@ def main():
         page.locator('#darkModeToggle').click()
         panel.get_by_role('button', name='定时任务', exact=True).click()
         panel.get_by_label('模型压缩包', exact=True).set_input_files(file('model.zip'))
-        panel.get_by_label('执行时间（本机时间）').fill((datetime.now() + timedelta(days=1)).isoformat(timespec='minutes'))
+        scheduled_date = (datetime.now() + timedelta(days=1)).date().isoformat()
+        date_input = panel.get_by_label('执行日期', exact=True)
+        time_input = panel.get_by_label('执行时间（本机时间，HH:MM）', exact=True)
+        expect(date_input).to_have_attribute('type', 'date')
+        date_input.fill(scheduled_date)
+        time_input.press_sequentially('25:00')
         panel.get_by_label('任务名称（可选）').fill('夜间模型更新')
-        panel.get_by_role('button', name='创建 BeX5 定时任务', exact=True).click()
+        schedule_button = panel.get_by_role('button', name='创建 BeX5 定时任务', exact=True)
+        previous_submissions = len(submissions)
+        schedule_button.click()
+        expect(time_input).to_be_focused()
+        assert len(submissions) == previous_submissions
+        time_input.clear()
+        time_input.press_sequentially('9:05')
+        schedule_button.click()
         expect(panel.locator('.bex5-task')).to_have_count(1)
+        assert f'{scheduled_date}T09:05'.encode() in submission_bodies[-1]
         shot('scheduled-tablet-dark')
         panel.get_by_role('button', name='取消任务', exact=True).click()
         expect(panel.locator('.bex5-task')).to_contain_text('已取消')
         panel.get_by_role('button', name='删除记录及上传文件').click()
         expect(panel.locator('.bex5-task')).to_have_count(0)
         panel.get_by_role('button', name='立即更新', exact=True).click()
+        relative = r'UI2\register\main\process\Return\returnActivity.js'
+        normalized = relative.replace('\\', '/')
+        for tab in ('立即更新', '定时任务'):
+            panel.get_by_role('button', name=tab, exact=True).click()
+            panel.get_by_label('单文件更新', exact=True).check()
+            panel.get_by_label('选择文件（可多选）').set_input_files(file('returnActivity.js'))
+            base = panel.get_by_label('模型根路径', exact=True)
+            target = panel.get_by_label('returnActivity.js 的相对路径')
+            base.fill('/home/Bex5_v3.9/model/')
+            target.fill(relative)
+            expect(panel.locator('.bex5-file-path small')).to_have_text(f'目标：/home/Bex5_v3.9/model/{normalized}')
+            base.fill(' /home/Bex5_v3.9/model/' + relative.rsplit('\\', 1)[0] + '\\ ')
+            target.fill(' returnActivity.js ')
+            expect(panel.locator('.bex5-file-path small')).to_have_text(f'目标：/home/Bex5_v3.9/model/{normalized}')
+            shot('single-path-' + ('immediate' if tab == '立即更新' else 'scheduled'))
+            if tab == '定时任务':
+                date_input.fill(scheduled_date)
+                time_input.fill('18:30')
+            panel.get_by_role('button', name='开始 BeX5 更新' if tab == '立即更新' else '创建 BeX5 定时任务', exact=True).click()
+            expected_base = '/home/Bex5_v3.9/model/' + normalized.rsplit('/', 1)[0]
+            assert ('\r\n\r\n' + expected_base + '\r\n').encode() in submission_bodies[-1]
+            assert b'["returnActivity.js"]' in submission_bodies[-1]
+            if tab == '立即更新':
+                finish()
+        panel.get_by_role('button', name='立即更新', exact=True).click()
+        panel.get_by_label('模型根路径', exact=True).fill('/home/Bex5_v3.9/model/')
         panel.get_by_label('单文件更新', exact=True).check()
         panel.get_by_label('选择文件（可多选）').set_input_files([file('one.w'), file('two.w')])
         panel.get_by_label('one.w 的相对路径').fill('UI2/one.w')

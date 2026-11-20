@@ -20,3 +20,6 @@ output/
 release-staging/
 github-candidate-*/
 github-release-*/
+/target/
+/.venv/
+/.deploy.lock

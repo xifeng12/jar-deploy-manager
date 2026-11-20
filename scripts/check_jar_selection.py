@@ -2,6 +2,7 @@
 import argparse
 import json
 import mimetypes
+from datetime import date, timedelta
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -44,6 +45,9 @@ def main():
                 jars.pop(name)
                 data = {"success": True}
         elif path in ("/api/deploy", "/api/restart"):
+            submitted.append((path, request.post_data_json))
+            data = {"success": True}
+        elif path == "/api/scheduled-tasks" and request.method == "POST":
             submitted.append((path, request.post_data_json))
             data = {"success": True}
         elif path in ("/api/deploy/history", "/api/scheduled-tasks", "/api/logs"):
@@ -109,6 +113,23 @@ def main():
         expect(page.locator(".selected-info")).to_have_text("已选: 0 服务器, 0 JAR包")
         page.locator(".server-item").filter(has_text="192.0.2.8").locator("input[type=checkbox]").check()
         expect(page.locator(".selected-info")).to_have_text("已选: 1 服务器, 1 JAR包")
+        page.get_by_role("button", name="定时任务").click()
+        date_input = page.get_by_label("执行日期", exact=True)
+        expect(date_input).to_have_attribute("type", "date")
+        scheduled_date = (date.today() + timedelta(days=1)).isoformat()
+        date_input.fill(scheduled_date)
+        time_input = page.get_by_label("执行时间（HH:MM）", exact=True)
+        time_input.press_sequentially("23:60")
+        create_task = page.get_by_role("button", name="创建任务")
+        create_task.click()
+        expect(page.get_by_text("请选择日期，并输入有效时间，如 09:30", exact=True)).to_be_visible()
+        assert all(path != "/api/scheduled-tasks" for path, _ in submitted)
+        time_input.clear()
+        time_input.press_sequentially("9:05")
+        create_task.click()
+        expect(page.get_by_text("定时任务创建成功", exact=True)).to_be_visible()
+        assert submitted[-1][0] == "/api/scheduled-tasks"
+        assert submitted[-1][1]["scheduled_at"] == f"{scheduled_date}T09:05:00"
         assert errors == [], errors
         print(json.dumps({"result": "PASS", "requests": submitted, "page_errors": errors}, ensure_ascii=False))
         browser.close()

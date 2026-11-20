@@ -24,10 +24,11 @@ export default defineConfig({
   },
   server: {
     proxy: {
-      '/api': 'http://127.0.0.1:5000',
-      '/static': 'http://127.0.0.1:5000',
+      '/api': { target: 'http://127.0.0.1:5000', changeOrigin: true },
+      '/static': { target: 'http://127.0.0.1:5000', changeOrigin: true },
       '/socket.io': {
         target: 'ws://127.0.0.1:5000',
+        changeOrigin: true,
         ws: true
       }
     }
