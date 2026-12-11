@@ -10,7 +10,10 @@ use axum::{
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::{fs, io::AsyncWriteExt};
+use tokio::{
+    fs,
+    io::{AsyncWriteExt, BufWriter},
+};
 use tower_http::services::ServeFile;
 use unicode_normalization::UnicodeNormalization;
 
@@ -155,14 +158,17 @@ pub async fn upload_jar(
         let name = resolve_jar_name(app.clone(), uploaded.to_owned()).await?;
         let directory = app.home.join("jars");
         let temporary = tempfile::NamedTempFile::new_in(&directory).map_err(ApiError::internal)?;
-        let mut file = fs::File::from_std(temporary.reopen().map_err(ApiError::internal)?);
+        let file = fs::File::from_std(temporary.reopen().map_err(ApiError::internal)?);
+        let mut writer = BufWriter::with_capacity(512 * 1024, file);
         while let Some(bytes) = field
             .chunk()
             .await
             .map_err(|_| ApiError::bad_request("上传文件不完整"))?
         {
-            file.write_all(&bytes).await.map_err(ApiError::internal)?;
+            writer.write_all(&bytes).await.map_err(ApiError::internal)?;
         }
+        writer.flush().await.map_err(ApiError::internal)?;
+        let file = writer.into_inner();
         file.sync_all().await.map_err(ApiError::internal)?;
         drop(file);
         temporary

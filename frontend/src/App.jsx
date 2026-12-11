@@ -621,7 +621,7 @@ export default function App() {
     const uploadedNames = [];
     let completed = 0;
     let nextIndex = 0;
-    const concurrency = Math.min(3, jarFiles.length);
+    const concurrency = Math.min(4, jarFiles.length);
 
     async function uploadOne(file) {
       setUploadText(`上传中 ${completed}/${jarFiles.length}：${file.name}`);

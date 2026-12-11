@@ -15,7 +15,14 @@ from threading import Lock, Event
 from crypto_utils import SecretEncryptionError, decrypt, encrypt, is_encrypted
 from db import get_all_servers, get_all_settings, set_settings, add_deploy_history
 from runtime_paths import get_runtime_paths
-from ssh_connection import AuthConfig, ConnectionConfig, ConnectionConfigurationError, SshConnectionFactory
+from ssh_connection import (
+    AuthConfig,
+    ConnectionConfig,
+    ConnectionConfigurationError,
+    SshConnectionFactory,
+    native_ssh_upload_available,
+    upload_file_native,
+)
 from jar_names import normalize_jar_name, normalize_jar_names
 
 deploy_lock = Lock()
@@ -478,15 +485,33 @@ class DeployService:
     def _restart_verified(self, ssh, jar_name, remote_script, start_wait):
         old_pids = self._jar_pids(ssh, jar_name)
         self._checked_command(ssh, f"source /etc/profile && {shlex.quote(remote_script)} restart")
-        time.sleep(start_wait)
-        for attempt in range(3):
+        wait_budget = max(float(start_wait), 0.0)
+        poll_interval = 1.5
+        if wait_budget <= 0:
+            for attempt in range(3):
+                new_pids = self._jar_pids(ssh, jar_name)
+                if new_pids and not (new_pids & old_pids):
+                    for pid in new_pids:
+                        self._checked_command(ssh, f"kill -0 {pid}")
+                    return
+                if attempt < 2:
+                    time.sleep(0.05)
+            raise RuntimeError("重启后未检测到新的存活 JAR 进程，不能确认启动成功")
+
+        time.sleep(min(poll_interval, wait_budget))
+        deadline = time.monotonic() + wait_budget + 10.0
+        attempts = 0
+        while True:
+            attempts += 1
             new_pids = self._jar_pids(ssh, jar_name)
             if new_pids and not (new_pids & old_pids):
                 for pid in new_pids:
                     self._checked_command(ssh, f"kill -0 {pid}")
                 return
-            if attempt < 2:
-                time.sleep(5)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 and attempts >= 3:
+                break
+            time.sleep(min(poll_interval, max(remaining, 0.05)))
         raise RuntimeError("重启后未检测到新的存活 JAR 进程，不能确认启动成功")
 
     def _restore_backup(self, ssh, backup, remote_jar):
@@ -498,21 +523,63 @@ class DeployService:
         finally:
             self._checked_command(ssh, f"rm -f -- {shlex.quote(temporary)}")
 
-    def _deploy_one(self, ssh, task, start_wait):
+    def _validate_upload_preconditions(self, task):
+        if not task["script_exists"]:
+            raise RuntimeError("启动脚本不存在，未上传或替换 JAR")
+        if task["jar_exists"] and not task["backup_file"]:
+            raise RuntimeError("备份未确认，禁止替换 JAR")
+
+    def _upload_to_temporary(self, ssh, sftp, task, temporary, connection_config=None, cancel_event=None):
+        self._validate_upload_preconditions(task)
+        uploaded_native = False
+        if (
+            connection_config is not None
+            and isinstance(sftp, paramiko.SFTPClient)
+            and native_ssh_upload_available()
+        ):
+            uploaded_native = upload_file_native(
+                connection_config,
+                task["local_jar"],
+                temporary,
+                cancel_event=cancel_event,
+            )
+            if not uploaded_native:
+                self.log(f"[{task['jar_name']}] 原生SSH直传未成功，回退到SFTP通道上传", "info")
+
+        if not uploaded_native:
+            if isinstance(sftp, paramiko.SFTPClient):
+                with open(task["local_jar"], "rb") as local_stream, sftp.open(temporary, "wb") as remote_stream:
+                    remote_stream.set_pipelined(True)
+                    remote_stream.MAX_REQUEST_SIZE = 131072
+                    while chunk := local_stream.read(131072):
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise InterruptedError("上传已取消")
+                        remote_stream.write(chunk)
+            else:
+                sftp.put(task["local_jar"], temporary)
+
+        if sftp.stat(temporary).st_size != os.path.getsize(task["local_jar"]):
+            raise RuntimeError("临时 JAR 上传大小不符，未替换旧文件")
+        if task["jar_exists"]:
+            sftp.chmod(temporary, sftp.stat(task["remote_jar"]).st_mode & 0o777)
+
+    def _deploy_one(self, ssh, task, start_wait, sftp=None, preuploaded_temporary=None, connection_config=None):
         remote = task["remote_jar"]
-        temporary = f"{remote}.upload-{uuid.uuid4().hex}"
+        temporary = preuploaded_temporary or f"{remote}.upload-{uuid.uuid4().hex}"
         replaced = False
-        sftp = ssh.open_sftp()
+        owns_sftp = sftp is None
+        if owns_sftp:
+            sftp = ssh.open_sftp()
         try:
-            if not task["script_exists"]:
-                raise RuntimeError("启动脚本不存在，未上传或替换 JAR")
-            if task["jar_exists"] and not task["backup_file"]:
-                raise RuntimeError("备份未确认，禁止替换 JAR")
-            sftp.put(task["local_jar"], temporary)
-            if sftp.stat(temporary).st_size != os.path.getsize(task["local_jar"]):
-                raise RuntimeError("临时 JAR 上传大小不符，未替换旧文件")
-            if task["jar_exists"]:
-                sftp.chmod(temporary, sftp.stat(remote).st_mode & 0o777)
+            self._validate_upload_preconditions(task)
+            if preuploaded_temporary is None:
+                self._upload_to_temporary(
+                    ssh,
+                    sftp,
+                    task,
+                    temporary,
+                    connection_config=connection_config,
+                )
             replaced = True
             sftp.posix_rename(temporary, remote)
             self._restart_verified(ssh, task["jar_name"], task["remote_script"], start_wait)
@@ -532,7 +599,8 @@ class DeployService:
                 sftp.remove(temporary)
             except OSError:
                 pass
-            sftp.close()
+            if owns_sftp:
+                sftp.close()
 
     def _deploy(self, selected_servers, selected_jars):
         global current_task, task_status, deploy_cancel_flag
@@ -658,26 +726,136 @@ class DeployService:
                     result["completed"] += len(jar_tasks)
                     return result
 
-                for index, task in enumerate(jar_tasks):
-                    if deploy_cancel_flag.is_set():
-                        result["skip"] += len(jar_tasks) - index
-                        result["completed"] += len(jar_tasks) - index
-                        break
+                server_sftp = ssh.open_sftp()
+                connection_config = getattr(connection, "config", None)
+                preupload_executor = ThreadPoolExecutor(max_workers=1) if len(jar_tasks) > 1 else None
+                next_preupload = None
 
-                    jar_name = task["jar_name"]
-                    self.log(f"{prefix} [{jar_name}] [上传] 正在上传JAR包...")
+                def remove_remote_temp(sftp_client, temp_path):
+                    if not temp_path or sftp_client is None:
+                        return
                     try:
-                        self._deploy_one(ssh, task, start_wait)
-                        self.log(f"{prefix} [{jar_name}] ✅ 新版本启动成功")
-                        result["success"] += 1
-                    except Exception as error:
-                        self.log(f"{prefix} [{jar_name}] ❌ 部署失败: {error}", "error")
-                        result["fail"] += 1
+                        sftp_client.remove(temp_path)
+                    except OSError:
+                        pass
 
-                    result["completed"] += 1
-                    if index < len(jar_tasks) - 1 and deploy_interval > 0:
-                        self.log(f"{prefix} [等待] {deploy_interval}秒后继续下一个JAR...")
-                        time.sleep(deploy_interval)
+                def run_preupload(next_task, next_temp):
+                    bg_sftp = ssh.open_sftp()
+                    try:
+                        self._upload_to_temporary(
+                            ssh,
+                            bg_sftp,
+                            next_task,
+                            next_temp,
+                            connection_config=connection_config,
+                            cancel_event=deploy_cancel_flag,
+                        )
+                        return next_temp
+                    except Exception:
+                        remove_remote_temp(bg_sftp, next_temp)
+                        raise
+                    finally:
+                        bg_sftp.close()
+
+                def maybe_schedule_preupload(target_index):
+                    if (
+                        preupload_executor is None
+                        or target_index >= len(jar_tasks)
+                        or deploy_cancel_flag.is_set()
+                    ):
+                        return None
+                    next_task = jar_tasks[target_index]
+                    if not next_task["script_exists"]:
+                        return None
+                    if next_task["jar_exists"] and not next_task["backup_file"]:
+                        return None
+                    next_temp = f"{next_task['remote_jar']}.upload-{uuid.uuid4().hex}"
+                    self.log(f"{prefix} [{next_task['jar_name']}] [预上传] 后台预上传下一JAR包...")
+                    future = preupload_executor.submit(run_preupload, next_task, next_temp)
+                    return (target_index, future, next_temp)
+
+                try:
+                    for index, task in enumerate(jar_tasks):
+                        if deploy_cancel_flag.is_set():
+                            result["skip"] += len(jar_tasks) - index
+                            result["completed"] += len(jar_tasks) - index
+                            break
+
+                        jar_name = task["jar_name"]
+                        preuploaded_temp = None
+                        if next_preupload is not None and next_preupload[0] == index:
+                            _, future, _ = next_preupload
+                            next_preupload = None
+                            try:
+                                preuploaded_temp = future.result()
+                            except InterruptedError:
+                                result["skip"] += len(jar_tasks) - index
+                                result["completed"] += len(jar_tasks) - index
+                                break
+                            except Exception as error:
+                                self.log(f"{prefix} [{jar_name}] ❌ 部署失败: {error}", "error")
+                                result["fail"] += 1
+                                result["completed"] += 1
+                                if index < len(jar_tasks) - 1 and deploy_interval > 0 and not deploy_cancel_flag.is_set():
+                                    self.log(f"{prefix} [等待] {deploy_interval}秒后继续下一个JAR...")
+                                    deploy_cancel_flag.wait(deploy_interval)
+                                continue
+                        else:
+                            self.log(f"{prefix} [{jar_name}] [上传] 正在上传JAR包...")
+                            if len(jar_tasks) > 1:
+                                temp_path = f"{task['remote_jar']}.upload-{uuid.uuid4().hex}"
+                                try:
+                                    self._upload_to_temporary(
+                                        ssh,
+                                        server_sftp,
+                                        task,
+                                        temp_path,
+                                        connection_config=connection_config,
+                                    )
+                                    preuploaded_temp = temp_path
+                                except Exception as error:
+                                    remove_remote_temp(server_sftp, temp_path)
+                                    self.log(f"{prefix} [{jar_name}] ❌ 部署失败: {error}", "error")
+                                    result["fail"] += 1
+                                    result["completed"] += 1
+                                    if index < len(jar_tasks) - 1 and deploy_interval > 0 and not deploy_cancel_flag.is_set():
+                                        self.log(f"{prefix} [等待] {deploy_interval}秒后继续下一个JAR...")
+                                        deploy_cancel_flag.wait(deploy_interval)
+                                    continue
+
+                        if len(jar_tasks) > 1:
+                            next_preupload = maybe_schedule_preupload(index + 1)
+
+                        try:
+                            self._deploy_one(
+                                ssh,
+                                task,
+                                start_wait,
+                                sftp=server_sftp,
+                                preuploaded_temporary=preuploaded_temp,
+                                connection_config=connection_config,
+                            )
+                            self.log(f"{prefix} [{jar_name}] ✅ 新版本启动成功")
+                            result["success"] += 1
+                        except Exception as error:
+                            self.log(f"{prefix} [{jar_name}] ❌ 部署失败: {error}", "error")
+                            result["fail"] += 1
+
+                        result["completed"] += 1
+                        if index < len(jar_tasks) - 1 and deploy_interval > 0 and not deploy_cancel_flag.is_set():
+                            self.log(f"{prefix} [等待] {deploy_interval}秒后继续下一个JAR...")
+                            deploy_cancel_flag.wait(deploy_interval)
+                finally:
+                    if next_preupload is not None:
+                        _, dangling_future, dangling_temp = next_preupload
+                        try:
+                            completed_temp = dangling_future.result()
+                            remove_remote_temp(server_sftp, completed_temp)
+                        except Exception:
+                            remove_remote_temp(server_sftp, dangling_temp)
+                    if preupload_executor is not None:
+                        preupload_executor.shutdown(wait=True)
+                    server_sftp.close()
 
                 return result
 

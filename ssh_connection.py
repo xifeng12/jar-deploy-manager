@@ -1,9 +1,17 @@
+import functools
 import os
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
 import tempfile
+import time
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock, Thread
 
 import paramiko
 from paramiko import SSHException
@@ -12,6 +20,249 @@ from runtime_paths import get_runtime_paths
 
 
 _host_keys_lock = Lock()
+TRANSPORT_WINDOW_SIZE = 16 * 1024 * 1024
+TRANSPORT_MAX_PACKET_SIZE = 65536
+
+
+def _tune_transport(client) -> None:
+    transport = client.get_transport() if hasattr(client, "get_transport") else None
+    if transport is None:
+        return
+    if hasattr(transport, "default_window_size"):
+        transport.default_window_size = TRANSPORT_WINDOW_SIZE
+    if hasattr(transport, "default_max_packet_size"):
+        transport.default_max_packet_size = TRANSPORT_MAX_PACKET_SIZE
+
+
+@functools.lru_cache(maxsize=1)
+def native_ssh_upload_available() -> bool:
+    if os.name != "posix":
+        return False
+    ssh_bin = shutil.which("ssh")
+    if not ssh_bin:
+        return False
+    try:
+        proc = subprocess.run(
+            [ssh_bin, "-V"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    version_text = f"{proc.stdout}\n{proc.stderr}"
+    match = re.search(r"OpenSSH_(\d+)\.(\d+)", version_text)
+    if not match:
+        return False
+    return (int(match.group(1)), int(match.group(2))) >= (8, 4)
+
+
+def _create_askpass(tmpdir: Path, name: str, secret: str, cleanups: ExitStack) -> Path:
+    sock_path = tmpdir / f"{name}.sock"
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(sock_path))
+    os.chmod(sock_path, 0o600)
+    server.listen(4)
+    server.settimeout(0.2)
+    stop_event = Event()
+    payload = f"{secret}\n".encode("utf-8")
+
+    def serve() -> None:
+        while not stop_event.is_set():
+            try:
+                conn, _ = server.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                conn.sendall(payload)
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    thread = Thread(target=serve, daemon=True)
+    thread.start()
+    cleanups.callback(server.close)
+    cleanups.callback(stop_event.set)
+
+    helper_path = tmpdir / f"{name}.py"
+    helper_path.write_text(
+        f"#!{sys.executable}\n"
+        "import socket, sys\n"
+        "sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+        f"sock.connect({str(sock_path)!r})\n"
+        "chunks = []\n"
+        "while data := sock.recv(4096):\n"
+        "    chunks.append(data)\n"
+        "sock.close()\n"
+        "sys.stdout.buffer.write(b''.join(chunks))\n",
+        encoding="utf-8",
+    )
+    os.chmod(helper_path, 0o700)
+    return helper_path
+
+
+def _ssh_auth_args(auth: "AuthConfig", tmpdir: Path, label: str, cleanups: ExitStack) -> tuple[list[str], Path | None]:
+    if auth.use_private_key:
+        key_path = Path(auth.key_path).expanduser()
+        if not key_path.is_file():
+            raise ConnectionConfigurationError("private key path does not exist")
+        args = [
+            "-i",
+            str(key_path),
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "PreferredAuthentications=publickey",
+        ]
+        helper = _create_askpass(tmpdir, label, auth.key_passphrase, cleanups) if auth.key_passphrase else None
+        return args, helper
+    if not auth.password:
+        raise ConnectionConfigurationError("password is required when private key authentication is disabled")
+    args = [
+        "-o",
+        "PubkeyAuthentication=no",
+        "-o",
+        "PreferredAuthentications=password,keyboard-interactive",
+        "-o",
+        "NumberOfPasswordPrompts=1",
+    ]
+    helper = _create_askpass(tmpdir, label, auth.password, cleanups)
+    return args, helper
+
+
+def _known_hosts_option_value(known_hosts: Path) -> str:
+    candidates = [known_hosts]
+    system_user_kh = Path.home() / ".ssh" / "known_hosts"
+    if system_user_kh.is_file() and system_user_kh != known_hosts:
+        candidates.append(system_user_kh)
+    return " ".join(f'"{path}"' if " " in str(path) else str(path) for path in candidates)
+
+
+def upload_file_native(
+    config: "ConnectionConfig",
+    local_path: str,
+    remote_path: str,
+    known_hosts: Path | None = None,
+    cancel_event: Event | None = None,
+) -> bool:
+    if not native_ssh_upload_available():
+        return False
+    ssh_bin = shutil.which("ssh")
+    if not ssh_bin:
+        return False
+    if config.mode not in ("direct", "jump"):
+        raise ConnectionConfigurationError("connection_mode must be direct or jump")
+    if config.mode == "jump" and (not config.jump_host or config.jump_auth is None):
+        raise ConnectionConfigurationError("jump mode requires jump host and authentication")
+
+    kh_path = known_hosts or get_runtime_paths().known_hosts
+    if not kh_path.exists() and not (Path.home() / ".ssh" / "known_hosts").is_file():
+        return False
+
+    common_args = [
+        "-T",
+        "-o",
+        "BatchMode=no",
+        "-o",
+        "ConnectTimeout=30",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-o",
+        "LogLevel=ERROR",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        f"UserKnownHostsFile={_known_hosts_option_value(kh_path)}",
+    ]
+
+    with ExitStack() as cleanups:
+        tmpdir = Path(tempfile.mkdtemp(prefix="deploy-ssh-"))
+        os.chmod(tmpdir, 0o700)
+        cleanups.callback(shutil.rmtree, tmpdir, True)
+
+        target_auth_args, target_helper = _ssh_auth_args(config.target_auth, tmpdir, "target", cleanups)
+        proxy_args: list[str] = []
+        if config.mode == "jump" and config.jump_auth is not None:
+            jump_auth_args, jump_helper = _ssh_auth_args(config.jump_auth, tmpdir, "jump", cleanups)
+            proxy_cmd: list[str] = []
+            if jump_helper is not None:
+                proxy_cmd.extend([
+                    "/usr/bin/env",
+                    f"SSH_ASKPASS={jump_helper}",
+                    "SSH_ASKPASS_REQUIRE=force",
+                    "DISPLAY=deploy:0",
+                ])
+            proxy_cmd.extend([
+                ssh_bin,
+                *common_args,
+                *jump_auth_args,
+                "-p",
+                str(config.jump_port),
+                "-W",
+                "%h:%p",
+                f"{config.jump_auth.username}@{config.jump_host}",
+            ])
+            proxy_args = ["-o", f"ProxyCommand={shlex.join(proxy_cmd)}"]
+
+        cmd = [
+            ssh_bin,
+            *common_args,
+            *target_auth_args,
+            "-p",
+            str(config.target_port),
+            *proxy_args,
+            f"{config.target_auth.username}@{config.target_host}",
+            f"sh -c 'cat > \"$1\"' -- {shlex.quote(remote_path)}",
+        ]
+        env = os.environ.copy()
+        if target_helper is not None:
+            env["SSH_ASKPASS"] = str(target_helper)
+            env["SSH_ASKPASS_REQUIRE"] = "force"
+            env["DISPLAY"] = "deploy:0"
+
+        file_size = os.path.getsize(local_path)
+        deadline = time.monotonic() + max(300.0, file_size / (256 * 1024) + 120.0)
+        with open(local_path, "rb") as local_stream:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=local_stream,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                env=env,
+                start_new_session=True,
+            )
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    if proc.stderr:
+                        proc.stderr.close()
+                    return rc == 0
+                if cancel_event is not None and cancel_event.is_set():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                    raise InterruptedError("上传已取消")
+                if time.monotonic() >= deadline:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                    return False
+                time.sleep(0.2)
 
 
 def _save_host_keys_atomic(known_hosts: Path, keys: paramiko.HostKeys):
@@ -75,9 +326,10 @@ class ConnectionConfig:
 
 
 class ManagedSshConnection:
-    def __init__(self, client, resources: ExitStack):
+    def __init__(self, client, resources: ExitStack, config: ConnectionConfig | None = None):
         self.client = client
         self._resources = resources
+        self.config = config
 
     def __enter__(self):
         return self
@@ -111,7 +363,7 @@ class SshConnectionFactory:
         except (ConnectionConfigurationError, OSError, RuntimeError, SSHException):
             resources.close()
             raise
-        return ManagedSshConnection(client, resources)
+        return ManagedSshConnection(client, resources, config=self.config)
 
     def _connect_via_jump(self, resources: ExitStack):
         if not self.config.jump_host or self.config.jump_auth is None:
@@ -159,6 +411,7 @@ class SshConnectionFactory:
                 **self._auth_kwargs(auth),
                 **({"sock": sock} if sock is not None else {}),
             )
+            _tune_transport(client)
         except (ConnectionConfigurationError, OSError, RuntimeError, SSHException):
             client.close()
             raise
