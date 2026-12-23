@@ -1,6 +1,8 @@
 import io
 import os
 import shlex
+import shutil
+import subprocess
 import socket
 import threading
 import time
@@ -353,6 +355,9 @@ class _UploadSshServer(paramiko.ServerInterface):
 
         def handle_exec():
             try:
+                if tokens[:2] == ["rsync", "--server"]:
+                    self._serve_rsync(channel, tokens)
+                    return
                 with open(target_path, "wb") as out:
                     while True:
                         chunk = channel.recv(65536)
@@ -369,6 +374,24 @@ class _UploadSshServer(paramiko.ServerInterface):
         self.channel_done_threads.append(thread)
         thread.start()
         return True
+
+
+    @staticmethod
+    def _serve_rsync(channel, tokens):
+        with subprocess.Popen(tokens, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as proc:
+            def receive():
+                try:
+                    while data := channel.recv(65536):
+                        proc.stdin.write(data)
+                except OSError:
+                    pass
+                finally:
+                    proc.stdin.close()
+
+            threading.Thread(target=receive, daemon=True).start()
+            while data := proc.stdout.read(65536):
+                channel.sendall(data)
+            channel.send_exit_status(proc.wait(timeout=5))
 
 
 def _override_direct_tcpip(transport, server):
@@ -512,3 +535,119 @@ def test_native_openssh_upload_direct_and_jump_loopback(monkeypatch, tmp_path):
         rejected_remote = tmp_path / "remote-rejected.jar"
         assert upload_file_native(direct_cfg, str(local_file), str(rejected_remote), known_hosts=known_hosts) is False
         assert not rejected_remote.exists()
+
+
+@pytest.mark.skipif(not (native_ssh_upload_available() and shutil.which("rsync")), reason="rsync + OpenSSH")
+@pytest.mark.parametrize("jump_mode", [False, True])
+def test_rsync_reuses_data_even_for_equal_size_and_mtime(monkeypatch, tmp_path, jump_mode):
+    monkeypatch.setenv("DEPLOY_HOME", str(tmp_path))
+    monkeypatch.setattr(paramiko.SSHClient, "load_system_host_keys", lambda self: None)
+    source = tmp_path / "app.jar"
+    basis = tmp_path / "old 'jar' 副本.upload-abc.rsync"
+    old = os.urandom(1024 * 1024)
+    basis.write_bytes(old)
+    source.write_bytes(b"NEW" + old[3:])
+    os.utime(basis, (source.stat().st_mtime, source.stat().st_mtime))
+    with _loopback_ssh_server("jump", "jump-pass") as jump, _loopback_ssh_server() as target:
+        config = ConnectionConfig(
+            mode="jump" if jump_mode else "direct",
+            target_host="127.0.0.1", target_port=target.port,
+            target_auth=AuthConfig(username="tester", password="test-password"),
+            jump_host="127.0.0.1", jump_port=jump.port,
+            jump_auth=AuthConfig(username="jump", password="jump-pass"),
+        )
+        with SshConnectionFactory(config).connect():
+            pass
+        literal = ssh_connection.upload_file_rsync(config, str(source), str(basis))
+        assert basis.read_bytes() == source.read_bytes()
+        assert 0 < literal < len(old) // 10
+
+
+@pytest.mark.parametrize("scenario,expected", [
+    ("delta", ["rsync"]),
+    ("first", ["ssh"]),
+    ("missing_local", ["ssh"]),
+    ("missing_remote", ["ssh"]),
+    ("partial", ["rsync", "ssh"]),
+    ("wrong_size", ["rsync", "ssh"]),
+    ("ssh_failed", ["rsync", "ssh", "sftp"]),
+    ("cancel", ["rsync"]),
+])
+def test_deploy_rsync_fallback_and_logs(monkeypatch, tmp_path, scenario, expected):
+    service = _make_service(monkeypatch, tmp_path, ["demo.jar"])
+    remote = ThreadSafeMultiJarRemote(["demo.jar"])
+    live = "/opt/app/jars/demo.jar"
+    payload = b"payload-demo.jar"
+    calls = []
+    if scenario == "first":
+        del remote.files[live]
+    original_exec = remote.exec_command
+
+    def execute(cmd, timeout=None):
+        if scenario == "first" and "printf 'script:'" in cmd:
+            return None, Output("script:exists\njar:missing\ndir:exists"), Output()
+        if cmd.startswith("command -v rsync"):
+            if scenario == "missing_remote":
+                return None, Output(code=127), Output("远端未找到 rsync")
+            src, dst = shlex.split(cmd)[-2:]
+            assert src.startswith("/opt/app/backup/demo.jar.")
+            assert dst.startswith(live + ".upload-") and dst.endswith(".rsync")
+            remote.files[dst] = remote.files[src]
+            return None, Output(), Output()
+        return original_exec(cmd, timeout)
+
+    def delta(config, local, dst, cancel_event):
+        calls.append("rsync")
+        assert remote.files[dst] == remote.files[live] == b"old"
+        remote.files[dst] = b"partial"
+        if scenario == "cancel":
+            raise InterruptedError("上传已取消")
+        if scenario in ("partial", "ssh_failed"):
+            raise OSError("模拟传输中断")
+        if scenario != "wrong_size":
+            remote.files[dst] = payload
+        return 3
+
+    def full(config, local, dst, cancel_event):
+        calls.append("ssh")
+        assert dst.startswith(live + ".upload-")
+        assert not any(path.endswith(".rsync") for path in remote.files)
+        if scenario == "ssh_failed":
+            return False
+        remote.files[dst] = payload
+        return True
+
+    def sftp(client, local, dst, cancel_event):
+        calls.append("sftp")
+        remote.files[dst] = payload
+
+    remote.exec_command = execute
+    connection = SimpleNamespace(client=remote, config=object(), close=remote.close)
+    monkeypatch.setattr(service, "open_ssh_connection", lambda ip: connection)
+    monkeypatch.setattr(ds.paramiko, "SFTPClient", _ThreadSafeSftp)
+    monkeypatch.setattr(ds, "native_ssh_upload_available", lambda: True)
+    monkeypatch.setattr(shutil, "which", lambda name: None if scenario == "missing_local" else name)
+    monkeypatch.setattr(ds, "upload_file_rsync", delta)
+    monkeypatch.setattr(ds, "upload_file_native", full)
+    monkeypatch.setattr(service, "_upload_sftp", sftp)
+    result = service.deploy(["10.0.0.8"], ["demo.jar"])
+    assert calls == expected
+    assert not any(".upload-" in path for path in remote.files)
+    if scenario != "first":
+        assert [v for k, v in remote.files.items() if "/backup/" in k] == [b"old"]
+    if scenario == "cancel":
+        assert remote.files[live] == b"old"
+        assert result["success"] == 0
+        return
+    assert result["success"] == 1
+    assert remote.files[live] == payload
+    log = next((tmp_path / "logs").glob("deploy_*.log")).read_text()
+    for stage in ("SSH 连接", "预检", "上传合计", "文件校验及权限", "原子替换",
+                  "重启脚本", "启动验证", "服务器合计"):
+        assert f"[{stage}] 耗时" in log
+    assert "[总耗时]" in log
+    if scenario == "delta":
+        assert "[备份及校验] 耗时" in log and "[rsync 增量上传] 耗时" in log
+        assert "新传 3 字节" in log
+    elif scenario != "first":
+        assert "回退到全量上传" in log

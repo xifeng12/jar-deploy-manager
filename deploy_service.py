@@ -3,6 +3,8 @@ import json
 import re
 import socket
 import shlex
+import shutil
+from contextlib import contextmanager
 from ipaddress import ip_address
 import paramiko
 import time
@@ -22,6 +24,7 @@ from ssh_connection import (
     SshConnectionFactory,
     native_ssh_upload_available,
     upload_file_native,
+    upload_file_rsync,
 )
 from jar_names import normalize_jar_name, normalize_jar_names
 
@@ -257,6 +260,14 @@ class DeployService:
         except Exception:
             self._write_log_file("实时日志推送失败，请查看本地日志", "warning")
 
+    @contextmanager
+    def _timed(self, stage):
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            self.log(f"{stage} 耗时 {time.monotonic() - started:.2f} 秒")
+
     def _emit_operation_event(self, event, result):
         try:
             self.socketio.emit(event, result)
@@ -438,9 +449,11 @@ class DeployService:
             result["error"] = str(error)
         finally:
             result.update(operation_id=operation_id, operation=operation)
+            elapsed = time.monotonic() - started
+            self.log(f"[总耗时] {elapsed:.2f} 秒")
             try:
                 add_deploy_history(servers, jars, result["success"], result["fail"], result["skip"],
-                                   round(time.monotonic() - started), f"{operation}:{result['status']}")
+                                   round(elapsed), f"{operation}:{result['status']}")
             except Exception as error:
                 result["audit_error"] = "历史记录保存失败，请保留日志"
                 self.log(f"[审计错误] 历史记录未保存: {error}", "error")
@@ -483,8 +496,14 @@ class DeployService:
                 and parts[0].isdigit() and os.path.basename(parts[1]) == jar_name}
 
     def _restart_verified(self, ssh, jar_name, remote_script, start_wait):
-        old_pids = self._jar_pids(ssh, jar_name)
-        self._checked_command(ssh, f"source /etc/profile && {shlex.quote(remote_script)} restart")
+        with self._timed(f"[{jar_name}] [查询旧进程]"):
+            old_pids = self._jar_pids(ssh, jar_name)
+        with self._timed(f"[{jar_name}] [重启脚本]"):
+            self._checked_command(ssh, f"source /etc/profile && {shlex.quote(remote_script)} restart")
+        with self._timed(f"[{jar_name}] [启动验证]"):
+            self._verify_new_process(ssh, jar_name, old_pids, start_wait)
+
+    def _verify_new_process(self, ssh, jar_name, old_pids, start_wait):
         wait_budget = max(float(start_wait), 0.0)
         poll_interval = 1.5
         if wait_budget <= 0:
@@ -529,39 +548,87 @@ class DeployService:
         if task["jar_exists"] and not task["backup_file"]:
             raise RuntimeError("备份未确认，禁止替换 JAR")
 
+    def _try_rsync(self, ssh, sftp, task, temporary, config, cancel_event):
+        prefix = task["prefix"]
+        if not shutil.which("rsync"):
+            self.log(f"{prefix} 本机无 rsync，回退到全量上传")
+            return False
+        # Isolate the basis from the live file, backup and any subsequent full upload.
+        basis = temporary + ".rsync"
+        staged = False
+        try:
+            with self._timed(f"{prefix} [rsync 准备]"):
+                self._checked_command(
+                    ssh, "command -v rsync >/dev/null || { echo '远端未找到 rsync' >&2; exit 127; }; "
+                    f"cp -- {shlex.quote(task['backup_file'])} {shlex.quote(basis)}",
+                )
+            with self._timed(f"{prefix} [rsync 增量上传]"):
+                literal = upload_file_rsync(config, task["local_jar"], basis, cancel_event=cancel_event)
+            if sftp.stat(basis).st_size != os.path.getsize(task["local_jar"]):
+                raise RuntimeError("rsync 文件大小不符")
+            sftp.posix_rename(basis, temporary)
+            staged = True
+        except InterruptedError:
+            raise
+        except (OSError, RuntimeError, paramiko.SSHException) as error:
+            self.log(f"{prefix} rsync 不可用或失败（{error}），回退到全量上传", "warning")
+            return False
+        finally:
+            if not staged:
+                try:
+                    sftp.remove(basis)
+                except FileNotFoundError:
+                    pass
+                except OSError as error:
+                    self.log(f"{prefix} 清理临时副本失败 {basis}（{error}）", "warning")
+        if literal is not None:
+            size = os.path.getsize(task["local_jar"])
+            self.log(f"{prefix} [rsync] 新传 {literal:,} 字节，复用 {size - literal:,} 字节")
+        return True
+
     def _upload_to_temporary(self, ssh, sftp, task, temporary, connection_config=None, cancel_event=None):
         self._validate_upload_preconditions(task)
-        uploaded_native = False
-        if (
-            connection_config is not None
-            and isinstance(sftp, paramiko.SFTPClient)
-            and native_ssh_upload_available()
-        ):
-            uploaded_native = upload_file_native(
-                connection_config,
-                task["local_jar"],
-                temporary,
-                cancel_event=cancel_event,
-            )
-            if not uploaded_native:
-                self.log(f"[{task['jar_name']}] 原生SSH直传未成功，回退到SFTP通道上传", "info")
-
-        if not uploaded_native:
-            if isinstance(sftp, paramiko.SFTPClient):
-                with open(task["local_jar"], "rb") as local_stream, sftp.open(temporary, "wb") as remote_stream:
-                    remote_stream.set_pipelined(True)
-                    remote_stream.MAX_REQUEST_SIZE = 131072
-                    while chunk := local_stream.read(131072):
-                        if cancel_event is not None and cancel_event.is_set():
-                            raise InterruptedError("上传已取消")
-                        remote_stream.write(chunk)
+        prefix = task["prefix"]
+        native = (connection_config is not None and isinstance(sftp, paramiko.SFTPClient)
+                  and native_ssh_upload_available())
+        with self._timed(f"{prefix} [上传合计]"):
+            uploaded = False
+            if not task["jar_exists"]:
+                self.log(f"{prefix} 首次部署，无旧包可复用，使用全量上传")
+            elif not native:
+                self.log(f"{prefix} 原生 SSH 不可用，使用 SFTP 全量上传")
             else:
-                sftp.put(task["local_jar"], temporary)
+                uploaded = self._try_rsync(ssh, sftp, task, temporary, connection_config, cancel_event)
+            if native and not uploaded:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("上传已取消")
+                with self._timed(f"{prefix} [SSH 全量上传]"):
+                    uploaded = upload_file_native(
+                        connection_config, task["local_jar"], temporary, cancel_event=cancel_event,
+                    )
+                if not uploaded:
+                    self.log(f"{prefix} 原生SSH直传未成功，回退到SFTP通道上传")
+            if not uploaded:
+                with self._timed(f"{prefix} [SFTP 全量上传]"):
+                    self._upload_sftp(sftp, task["local_jar"], temporary, cancel_event)
 
-        if sftp.stat(temporary).st_size != os.path.getsize(task["local_jar"]):
-            raise RuntimeError("临时 JAR 上传大小不符，未替换旧文件")
-        if task["jar_exists"]:
-            sftp.chmod(temporary, sftp.stat(task["remote_jar"]).st_mode & 0o777)
+        with self._timed(f"{prefix} [文件校验及权限]"):
+            if sftp.stat(temporary).st_size != os.path.getsize(task["local_jar"]):
+                raise RuntimeError("临时 JAR 上传大小不符，未替换旧文件")
+            if task["jar_exists"]:
+                sftp.chmod(temporary, sftp.stat(task["remote_jar"]).st_mode & 0o777)
+
+    def _upload_sftp(self, sftp, local_path, temporary, cancel_event):
+        if not isinstance(sftp, paramiko.SFTPClient):
+            sftp.put(local_path, temporary)
+            return
+        with open(local_path, "rb") as local_stream, sftp.open(temporary, "wb") as remote_stream:
+            remote_stream.set_pipelined(True)
+            remote_stream.MAX_REQUEST_SIZE = 131072
+            while chunk := local_stream.read(131072):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("上传已取消")
+                remote_stream.write(chunk)
 
     def _deploy_one(self, ssh, task, start_wait, sftp=None, preuploaded_temporary=None, connection_config=None):
         remote = task["remote_jar"]
@@ -580,13 +647,15 @@ class DeployService:
                     temporary,
                     connection_config=connection_config,
                 )
-            replaced = True
-            sftp.posix_rename(temporary, remote)
+            with self._timed(f"{task['prefix']} [原子替换]"):
+                replaced = True
+                sftp.posix_rename(temporary, remote)
             self._restart_verified(ssh, task["jar_name"], task["remote_script"], start_wait)
         except Exception:
             if replaced and task["backup_file"]:
                 try:
-                    self._restore_backup(ssh, task["backup_file"], remote)
+                    with self._timed(f"{task['prefix']} [恢复备份]"):
+                        self._restore_backup(ssh, task["backup_file"], remote)
                     self._restart_verified(ssh, task["jar_name"], task["remote_script"], start_wait)
                     self.log(f"[恢复] {task['jar_name']} 已恢复旧文件并验证启动；备份保留", "warning")
                 except Exception as recovery_error:
@@ -637,6 +706,7 @@ class DeployService:
                           deploy_interval, start_wait, jars_dir):
             result = {"success": 0, "fail": 0, "skip": 0, "completed": 0}
             prefix = f"[{server_ip}]"
+            server_started = time.monotonic()
             ssh = None
             connection = None
             jar_tasks = []
@@ -649,7 +719,8 @@ class DeployService:
             try:
                 self.log(f"\n{'═' * 50}")
                 self.log(f"{prefix} 🖥️ 服务器队列开始，共 {len(server_jars)} 个JAR")
-                connection = self.open_ssh_connection(server_ip)
+                with self._timed(f"{prefix} [SSH 连接]"):
+                    connection = self.open_ssh_connection(server_ip)
                 ssh = connection.client
 
                 for jar_name in server_jars:
@@ -663,6 +734,7 @@ class DeployService:
                     remote_jar = f"{jar_dir}/{jar_name}"
                     remote_script = f"{script_dir.rstrip('/')}/{script_name}"
                     jar_tasks.append({
+                        "prefix": f"{prefix} [{jar_name}]",
                         "jar_name": jar_name,
                         "local_jar": local_jar,
                         "remote_jar": remote_jar,
@@ -675,28 +747,28 @@ class DeployService:
                     return result
 
                 self.log(f"{prefix} [预检] 检查远程文件状态...")
-                dir_missing = False
-                for task in jar_tasks:
-                    q_script = shlex.quote(task["remote_script"])
-                    q_jar = shlex.quote(task["remote_jar"])
-                    q_dir = shlex.quote(os.path.dirname(task["remote_jar"]))
-                    stdin, stdout, stderr = ssh.exec_command(
-                        f"printf 'script:'; test -f {q_script} && echo 'exists' || echo 'missing';"
-                        f"printf 'jar:'; test -f {q_jar} && echo 'exists' || echo 'missing';"
-                        f"printf 'dir:'; test -d {q_dir} && echo 'exists' || echo 'missing'"
-                    )
-                    out = stdout.read().decode().strip()
-                    task["script_exists"] = "script:exists" in out
-                    task["jar_exists"] = "jar:exists" in out
-                    task["dir_exists"] = "dir:exists" in out
-                    if not task["script_exists"]:
-                        self.log(f"{prefix}   ⚠️ {task['script_name']} 不存在", "warning")
-                    if not task["jar_exists"]:
-                        self.log(f"{prefix}   ⚠️ {task['jar_name']} 远程不存在", "warning")
-                    if not task["dir_exists"]:
-                        self.log(f"{prefix}   ❌ 目录不存在: {os.path.dirname(task['remote_jar'])}", "error")
-                        dir_missing = True
-
+                with self._timed(f"{prefix} [预检]"):
+                    dir_missing = False
+                    for task in jar_tasks:
+                        q_script = shlex.quote(task["remote_script"])
+                        q_jar = shlex.quote(task["remote_jar"])
+                        q_dir = shlex.quote(os.path.dirname(task["remote_jar"]))
+                        stdin, stdout, stderr = ssh.exec_command(
+                            f"printf 'script:'; test -f {q_script} && echo 'exists' || echo 'missing';"
+                            f"printf 'jar:'; test -f {q_jar} && echo 'exists' || echo 'missing';"
+                            f"printf 'dir:'; test -d {q_dir} && echo 'exists' || echo 'missing'"
+                        )
+                        out = stdout.read().decode().strip()
+                        task["script_exists"] = "script:exists" in out
+                        task["jar_exists"] = "jar:exists" in out
+                        task["dir_exists"] = "dir:exists" in out
+                        if not task["script_exists"]:
+                            self.log(f"{prefix}   ⚠️ {task['script_name']} 不存在", "warning")
+                        if not task["jar_exists"]:
+                            self.log(f"{prefix}   ⚠️ {task['jar_name']} 远程不存在", "warning")
+                        if not task["dir_exists"]:
+                            self.log(f"{prefix}   ❌ 目录不存在: {os.path.dirname(task['remote_jar'])}", "error")
+                            dir_missing = True
                 if dir_missing:
                     self.log(f"{prefix}   ❌ 部署中止：请检查 jar_dir 和 script_dir 配置", "error")
                     result["fail"] += len(jar_tasks)
@@ -712,10 +784,11 @@ class DeployService:
                         remote_jar = task["remote_jar"]
                         q_remote = shlex.quote(remote_jar)
                         backup_file = f"{backup_dir}/{jar_name}.原{datetime.now():%Y%m%d%H%M%S}_{uuid.uuid4().hex}"
-                        self._checked_command(ssh,
-                            f"mkdir -p -- {shlex.quote(backup_dir)} && "
-                            f"cp -p -- {q_remote} {shlex.quote(backup_file)} && "
-                            f"cmp -s -- {q_remote} {shlex.quote(backup_file)}")
+                        with self._timed(f"{task['prefix']} [备份及校验]"):
+                            self._checked_command(ssh,
+                                f"mkdir -p -- {shlex.quote(backup_dir)} && "
+                                f"cp -p -- {q_remote} {shlex.quote(backup_file)} && "
+                                f"cmp -s -- {q_remote} {shlex.quote(backup_file)}")
                         task["backup_file"] = backup_file
                         self.log(f"{prefix}   ✓ {jar_name} → {task['backup_file']}")
                     else:
@@ -726,10 +799,17 @@ class DeployService:
                     result["completed"] += len(jar_tasks)
                     return result
 
-                server_sftp = ssh.open_sftp()
+                with self._timed(f"{prefix} [SFTP 连接]"):
+                    server_sftp = ssh.open_sftp()
                 connection_config = getattr(connection, "config", None)
                 preupload_executor = ThreadPoolExecutor(max_workers=1) if len(jar_tasks) > 1 else None
                 next_preupload = None
+
+                def wait_for_next_jar(index):
+                    if index < len(jar_tasks) - 1 and deploy_interval > 0 and not deploy_cancel_flag.is_set():
+                        self.log(f"{prefix} [等待] {deploy_interval}秒后继续下一个JAR...")
+                        with self._timed(f"{prefix} [部署间隔]"):
+                            deploy_cancel_flag.wait(deploy_interval)
 
                 def remove_remote_temp(sftp_client, temp_path):
                     if not temp_path or sftp_client is None:
@@ -796,9 +876,7 @@ class DeployService:
                                 self.log(f"{prefix} [{jar_name}] ❌ 部署失败: {error}", "error")
                                 result["fail"] += 1
                                 result["completed"] += 1
-                                if index < len(jar_tasks) - 1 and deploy_interval > 0 and not deploy_cancel_flag.is_set():
-                                    self.log(f"{prefix} [等待] {deploy_interval}秒后继续下一个JAR...")
-                                    deploy_cancel_flag.wait(deploy_interval)
+                                wait_for_next_jar(index)
                                 continue
                         else:
                             self.log(f"{prefix} [{jar_name}] [上传] 正在上传JAR包...")
@@ -818,9 +896,7 @@ class DeployService:
                                     self.log(f"{prefix} [{jar_name}] ❌ 部署失败: {error}", "error")
                                     result["fail"] += 1
                                     result["completed"] += 1
-                                    if index < len(jar_tasks) - 1 and deploy_interval > 0 and not deploy_cancel_flag.is_set():
-                                        self.log(f"{prefix} [等待] {deploy_interval}秒后继续下一个JAR...")
-                                        deploy_cancel_flag.wait(deploy_interval)
+                                    wait_for_next_jar(index)
                                     continue
 
                         if len(jar_tasks) > 1:
@@ -842,9 +918,7 @@ class DeployService:
                             result["fail"] += 1
 
                         result["completed"] += 1
-                        if index < len(jar_tasks) - 1 and deploy_interval > 0 and not deploy_cancel_flag.is_set():
-                            self.log(f"{prefix} [等待] {deploy_interval}秒后继续下一个JAR...")
-                            deploy_cancel_flag.wait(deploy_interval)
+                        wait_for_next_jar(index)
                 finally:
                     if next_preupload is not None:
                         _, dangling_future, dangling_temp = next_preupload
@@ -868,6 +942,7 @@ class DeployService:
             finally:
                 if connection:
                     connection.close()
+                self.log(f"{prefix} [服务器合计] 耗时 {time.monotonic() - server_started:.2f} 秒")
 
         try:
             self.load_config()

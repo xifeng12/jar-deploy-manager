@@ -3,12 +3,13 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, Lock, Thread
@@ -145,18 +146,11 @@ def _known_hosts_option_value(known_hosts: Path) -> str:
     return " ".join(f'"{path}"' if " " in str(path) else str(path) for path in candidates)
 
 
-def upload_file_native(
-    config: "ConnectionConfig",
-    local_path: str,
-    remote_path: str,
-    known_hosts: Path | None = None,
-    cancel_event: Event | None = None,
-) -> bool:
-    if not native_ssh_upload_available():
-        return False
+@contextmanager
+def _native_ssh(config: "ConnectionConfig", known_hosts: Path | None):
     ssh_bin = shutil.which("ssh")
-    if not ssh_bin:
-        return False
+    if not ssh_bin or not native_ssh_upload_available():
+        raise FileNotFoundError("OpenSSH 不可用")
     if config.mode not in ("direct", "jump"):
         raise ConnectionConfigurationError("connection_mode must be direct or jump")
     if config.mode == "jump" and (not config.jump_host or config.jump_auth is None):
@@ -164,7 +158,7 @@ def upload_file_native(
 
     kh_path = known_hosts or get_runtime_paths().known_hosts
     if not kh_path.exists() and not (Path.home() / ".ssh" / "known_hosts").is_file():
-        return False
+        raise FileNotFoundError("缺少已知主机文件")
 
     common_args = [
         "-T",
@@ -213,56 +207,84 @@ def upload_file_native(
             ])
             proxy_args = ["-o", f"ProxyCommand={shlex.join(proxy_cmd)}"]
 
-        cmd = [
-            ssh_bin,
-            *common_args,
-            *target_auth_args,
-            "-p",
-            str(config.target_port),
-            *proxy_args,
-            f"{config.target_auth.username}@{config.target_host}",
-            f"sh -c 'cat > \"$1\"' -- {shlex.quote(remote_path)}",
-        ]
+        ssh_args = [ssh_bin, *common_args, *target_auth_args, "-p", str(config.target_port), *proxy_args]
         env = os.environ.copy()
         if target_helper is not None:
             env["SSH_ASKPASS"] = str(target_helper)
             env["SSH_ASKPASS_REQUIRE"] = "force"
             env["DISPLAY"] = "deploy:0"
 
-        file_size = os.path.getsize(local_path)
-        deadline = time.monotonic() + max(300.0, file_size / (256 * 1024) + 120.0)
-        with open(local_path, "rb") as local_stream:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=local_stream,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                env=env,
-                start_new_session=True,
-            )
+        yield ssh_args, env
+
+
+def _run_upload(cmd, env, local_path, cancel_event, stdin=subprocess.DEVNULL):
+    timeout = max(300.0, os.path.getsize(local_path) / (256 * 1024) + 120.0)
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(cmd, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          env=env, start_new_session=True) as proc:
+        try:
             while True:
-                rc = proc.poll()
-                if rc is not None:
-                    if proc.stderr:
-                        proc.stderr.close()
-                    return rc == 0
                 if cancel_event is not None and cancel_event.is_set():
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=2)
                     raise InterruptedError("上传已取消")
-                if time.monotonic() >= deadline:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=2)
-                    return False
-                time.sleep(0.2)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("上传超时")
+                try:
+                    output, _ = proc.communicate(timeout=min(0.2, remaining) if cancel_event else remaining)
+                    if proc.returncode:
+                        raise OSError(f"上传进程退出码 {proc.returncode}")
+                    return output
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if proc.poll() is None:
+                # rsync 会派生 ssh，取消时两者都必须退出。
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
+def upload_file_native(
+    config: "ConnectionConfig",
+    local_path: str,
+    remote_path: str,
+    known_hosts: Path | None = None,
+    cancel_event: Event | None = None,
+) -> bool:
+    try:
+        with _native_ssh(config, known_hosts) as (ssh_args, env), open(local_path, "rb") as stream:
+            cmd = [*ssh_args, f"{config.target_auth.username}@{config.target_host}",
+                   f"sh -c 'cat > \"$1\"' -- {shlex.quote(remote_path)}"]
+            _run_upload(cmd, env, local_path, cancel_event, stream)
+            return True
+    except InterruptedError:
+        raise
+    except OSError:
+        return False
+
+
+def upload_file_rsync(
+    config: "ConnectionConfig",
+    local_path: str,
+    temporary: str,
+    known_hosts: Path | None = None,
+    cancel_event: Event | None = None,
+) -> int | None:
+    """Update a private copy of the old JAR and return literal bytes when reported."""
+    with _native_ssh(config, known_hosts) as (ssh_args, env):
+        # rsync -e doubles embedded quotes, unlike shell escaping. Keep ProxyCommand intact.
+        rsh = " ".join('"' + arg.replace('"', '""') + '"' for arg in ssh_args)
+        host = config.target_host
+        if ":" in host:
+            host = f"[{host}]"
+        destination = f"{config.target_auth.username}@{host}:{temporary}"
+        cmd = ["rsync", "-s", "--ignore-times", "--no-whole-file", "--timeout=60",
+               "--stats", "--no-human-readable",
+               "-e", rsh, "--", os.path.abspath(local_path), destination]
+        output = _run_upload(cmd, dict(env, LC_ALL="C"), local_path, cancel_event)
+        match = re.search(rb"^Literal data: ([0-9]+) bytes", output, re.MULTILINE)
+        return int(match[1]) if match else None
 
 
 def _save_host_keys_atomic(known_hosts: Path, keys: paramiko.HostKeys):
