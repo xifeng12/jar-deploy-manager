@@ -12,7 +12,7 @@
 
 ## Windows 便携版
 
-下载 `jar-deploy-manager-windows-x64-v0.1.0.zip`，解压后双击 `jar-deploy-manager.exe`。首次启动会在 EXE 同级目录创建 `data/`、`jars/`、`logs/`、`scheduled_tasks.json` 与 `known_hosts`；可用 `DEPLOY_HOME` 指定另一运行目录。
+下载 `jar-deploy-manager-windows-x64-v0.2.0.zip`，解压后双击 `jar-deploy-manager.exe`。首次启动会在 EXE 同级目录创建 `data/`、`jars/`、`logs/`、`scheduled_tasks.json` 与 `known_hosts`；可用 `DEPLOY_HOME` 指定另一运行目录。
 
 发布包不需要 Python。关闭控制台窗口会停止本地服务。
 
