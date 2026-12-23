@@ -641,7 +641,7 @@ def test_deploy_rsync_fallback_and_logs(monkeypatch, tmp_path, scenario, expecte
         return
     assert result["success"] == 1
     assert remote.files[live] == payload
-    log = next((tmp_path / "logs").glob("deploy_*.log")).read_text()
+    log = next((tmp_path / "logs").glob("deploy_*.log")).read_text(encoding="utf-8")
     for stage in ("SSH 连接", "预检", "上传合计", "文件校验及权限", "原子替换",
                   "重启脚本", "启动验证", "服务器合计"):
         assert f"[{stage}] 耗时" in log
