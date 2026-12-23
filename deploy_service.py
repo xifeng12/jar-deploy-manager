@@ -27,6 +27,7 @@ from ssh_connection import (
     upload_file_rsync,
 )
 from jar_names import normalize_jar_name, normalize_jar_names
+from windows_rsync import bundled_rsync, upload_windows_rsync
 
 deploy_lock = Lock()
 deploy_cancel_flag = Event()
@@ -548,9 +549,9 @@ class DeployService:
         if task["jar_exists"] and not task["backup_file"]:
             raise RuntimeError("备份未确认，禁止替换 JAR")
 
-    def _try_rsync(self, ssh, sftp, task, temporary, config, cancel_event):
+    def _try_rsync(self, ssh, sftp, task, temporary, config, cancel_event, windows_client=None):
         prefix = task["prefix"]
-        if not shutil.which("rsync"):
+        if not windows_client and not shutil.which("rsync"):
             self.log(f"{prefix} 本机无 rsync，回退到全量上传")
             return False
         # Isolate the basis from the live file, backup and any subsequent full upload.
@@ -563,14 +564,17 @@ class DeployService:
                     f"cp -- {shlex.quote(task['backup_file'])} {shlex.quote(basis)}",
                 )
             with self._timed(f"{prefix} [rsync 增量上传]"):
-                literal = upload_file_rsync(config, task["local_jar"], basis, cancel_event=cancel_event)
+                if windows_client:
+                    literal = upload_windows_rsync(ssh, windows_client, task["local_jar"], basis, cancel_event)
+                else:
+                    literal = upload_file_rsync(config, task["local_jar"], basis, cancel_event=cancel_event)
             if sftp.stat(basis).st_size != os.path.getsize(task["local_jar"]):
                 raise RuntimeError("rsync 文件大小不符")
             sftp.posix_rename(basis, temporary)
             staged = True
         except InterruptedError:
             raise
-        except (OSError, RuntimeError, paramiko.SSHException) as error:
+        except (OSError, EOFError, RuntimeError, paramiko.SSHException) as error:
             self.log(f"{prefix} rsync 不可用或失败（{error}），回退到全量上传", "warning")
             return False
         finally:
@@ -591,14 +595,15 @@ class DeployService:
         prefix = task["prefix"]
         native = (connection_config is not None and isinstance(sftp, paramiko.SFTPClient)
                   and native_ssh_upload_available())
+        windows_client = bundled_rsync() if not native else None
         with self._timed(f"{prefix} [上传合计]"):
             uploaded = False
             if not task["jar_exists"]:
                 self.log(f"{prefix} 首次部署，无旧包可复用，使用全量上传")
-            elif not native:
-                self.log(f"{prefix} 原生 SSH 不可用，使用 SFTP 全量上传")
+            elif not (native or windows_client):
+                self.log(f"{prefix} 增量上传不可用，使用 SFTP 全量上传")
             else:
-                uploaded = self._try_rsync(ssh, sftp, task, temporary, connection_config, cancel_event)
+                uploaded = self._try_rsync(ssh, sftp, task, temporary, connection_config, cancel_event, windows_client)
             if native and not uploaded:
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("上传已取消")

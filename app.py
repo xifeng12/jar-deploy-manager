@@ -9,6 +9,18 @@ import errno
 import sys
 import webbrowser
 from ipaddress import ip_address
+
+if __name__ == "__main__" and os.name == "nt":
+    if sys.argv[1:2] == ["--rsync-bridge"]:
+        from windows_rsync import run_bridge
+
+        raise SystemExit(run_bridge(sys.argv[2:]))
+
+    from runtime_paths import get_runtime_paths
+    from windows_instance import claim_instance
+
+    listen_for_reopen = claim_instance(get_runtime_paths().home, "--no-browser" not in sys.argv[1:])
+
 from werkzeug.serving import ThreadedWSGIServer
 from flask import Flask, request, jsonify, send_from_directory
 from flask_socketio import SocketIO, emit
@@ -540,6 +552,8 @@ def add_no_cache(response):
 if __name__ == "__main__":
     url = f"http://127.0.0.1:{PUBLIC_PORT}"
     print(f"部署管理平台 {url}", flush=True)
+    if os.name == "nt":
+        listen_for_reopen(lambda: webbrowser.open(url))
     if "--no-browser" not in sys.argv[1:]:
         threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
     server.serve_forever()

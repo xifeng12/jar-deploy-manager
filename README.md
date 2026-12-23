@@ -12,9 +12,11 @@
 
 ## Windows 便携版
 
-下载 `jar-deploy-manager-windows-x64-v0.2.0.zip`，解压后双击 `jar-deploy-manager.exe`。首次启动会在 EXE 同级目录创建 `data/`、`jars/`、`logs/`、`scheduled_tasks.json` 与 `known_hosts`；可用 `DEPLOY_HOME` 指定另一运行目录。
+下载 [Windows x64 便携包](https://github.com/xifeng12/jar-deploy-manager/releases/download/v0.2.1/jar-deploy-manager-windows-x64-v0.2.1.zip)，完整解压到 Windows 本地磁盘，双击 `jar-deploy-manager.exe`。首次启动会在 EXE 同级目录创建 `data/`、`jars/`、`logs/`、`scheduled_tasks.json` 与 `known_hosts`；可用 `DEPLOY_HOME` 指定另一运行目录。
 
-发布包不需要 Python。关闭控制台窗口会停止本地服务。
+同一 Windows 会话中，使用同一运行目录再次启动 EXE 时，原进程会在浏览器中打开它实际监听的地址。传入 `--no-browser` 时不打开页面。选择不同的 `DEPLOY_HOME` 可以同时运行独立实例。关闭原控制台窗口会停止本地服务。
+
+无需安装 Python、WSL 或系统级 rsync。升级前请关闭旧版并备份运行目录，完整更新 EXE 和 `_internal` 文件夹。请勿将 SQLite 运行数据放在 WSL 共享路径上，以免发生文件锁错误。
 
 ## 配置
 
@@ -28,7 +30,10 @@ Windows 便携版使用 DPAPI 加密密码和私钥口令。WSL 启动脚本从 
 
 ## JAR 增量上传和耗时日志
 
-手动部署、定时部署和后台预上传共用同一上传流程。WSL/Linux 上，已有旧包且本机支持 OpenSSH 8.4+ 时，程序会优先使用本机和目标机的 `rsync`，沿用配置的直连或跳板机。跳板机只负责转发。首次部署直接全量上传。任一端缺少 `rsync`、传输失败或临时文件大小不符时，自动回退到 SSH 全量上传，SSH 直传不可用时使用 SFTP。
+手动部署、定时部署和后台预上传共用同一上传流程。首次部署直接全量上传。后续更新在目标机可用 `rsync` 时优先增量传输。直连和跳板机均支持，跳板机无需安装 rsync。
+
+- Windows x64 便携版内置 [rsync-windows](https://github.com/nuket/rsync-windows/tree/v3.5.0-gdeeda96f)，使用已认证的 SSH 连接。客户端缺失、增量传输失败或文件大小不符时自动回退到 SFTP 全量上传。
+- WSL/Linux 使用本机的 rsync 和 OpenSSH 8.4+，增量上传失败时依次尝试 SSH 直传和 SFTP。
 
 增量上传以已校验备份的独立副本为基础。请在目标目录为临时副本和 rsync 生成的新文件预留空间，另计备份。程序不会直接对正式 JAR 或备份运行 rsync。
 
@@ -81,4 +86,4 @@ npm run build
 
 测试使用临时 `DEPLOY_HOME` 和模拟 SSH，不会访问实际部署服务器。`scripts/check_jar_selection.py`、`scripts/check_health_ui.py`、`scripts/check_bex5_ui.py` 可在已安装 Python Playwright/Chromium 的开发环境中检查构建后的界面；它们拦截所有请求，不启动真实部署。`scripts/check_bex5_http.py` 在临时运行目录启动本机随机端口，验证真实 HTTP、Socket.IO 命名空间隔离及取消流程，部署引擎使用模拟实现。
 
-Windows 便携版项目的 PyInstaller 入口为 `app.py`，打包脚本位于 `scripts/build_windows.ps1`。
+Windows 便携版项目的 PyInstaller 入口为 `app.py`，打包脚本位于 `scripts/build_windows.ps1`。打包时会从上游下载固定版本的 rsync x64 压缩包并校验 SHA-256，离线构建时可用 `RSYNC_WINDOWS_ARCHIVE` 指定同一压缩包。随附客户端的许可证和源码地址见 `_internal/rsync/COPYING.txt` 与 `_internal/rsync/SOURCE.txt`。
