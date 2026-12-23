@@ -15,7 +15,7 @@ use axum::{
     routing::{get, post},
 };
 use serde_json::json;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UnixDatagram};
 use tower_http::{
     services::{ServeDir, ServeFile},
     set_header::SetResponseHeaderLayer,
@@ -76,12 +76,17 @@ async fn main() -> Result<()> {
         env::current_dir()?.join(home)
     };
     let port = env::var("DEPLOY_PORT")
-        .unwrap_or_else(|_| "5000".into())
+        .unwrap_or_else(|_| "18527".into())
         .parse::<u16>()
         .context("DEPLOY_PORT must be a port number")?;
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-        .await
-        .context("Cannot listen on the requested loopback port")?;
+    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
+        Err(error) if port != 0 && error.kind() == io::ErrorKind::AddrInUse => {
+            eprintln!("端口 {port} 已被占用，自动分配空闲端口");
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await
+        }
+        result => result,
+    }
+    .context("Cannot listen on the loopback interface")?;
     let port = listener.local_addr()?.port();
     for (base, relative) in [(&home, "data"), (&home, "jars"), (&home, "logs")] {
         tokio::fs::create_dir_all(base.join(relative)).await?;
@@ -90,8 +95,12 @@ async fn main() -> Result<()> {
     let (backend, mut child) = worker::start(&root, &home, port).await?;
     let app = router(App { home, port }, root, backend);
     let url = format!("http://127.0.0.1:{port}");
+    if let Some(path) = env::var_os("DEPLOY_REOPEN_SOCKET") {
+        let socket = UnixDatagram::bind(path).context("Cannot listen for browser requests")?;
+        tokio::spawn(handle_reopen(socket, url.clone()));
+    }
     println!("部署管理平台 {url}");
-    if env::args_os().skip(1).any(|arg| arg == "--open-browser") {
+    if !env::args_os().skip(1).any(|arg| arg == "--no-browser") {
         tokio::spawn(open_browser(url));
     }
     let server = std::future::IntoFuture::into_future(
@@ -103,6 +112,15 @@ async fn main() -> Result<()> {
     }
     child.kill().await?;
     Ok(())
+}
+
+async fn handle_reopen(socket: UnixDatagram, url: String) {
+    let mut message = [0; 16];
+    while let Ok(size) = socket.recv(&mut message).await {
+        if &message[..size] == b"open" {
+            tokio::spawn(open_browser(url.clone()));
+        }
+    }
 }
 
 async fn open_browser(url: String) {

@@ -109,7 +109,7 @@ def main():
         page.on('pageerror', lambda error: errors.append(str(error)))
         page.on('dialog', lambda dialog: dialog.accept() if accept_dialogs else dialog.dismiss())
         page.route('**/*', handle)
-        page.goto('http://127.0.0.1:5000/')
+        page.goto('http://127.0.0.1:18527/')
 
         def shot(label):
             page.screenshot(path=OUTPUT / f'bex5-{label}.png', full_page=True)

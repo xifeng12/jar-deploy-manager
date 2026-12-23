@@ -1,7 +1,6 @@
 import atexit
 import ipaddress
 import json
-import os
 import posixpath
 import uuid
 import zipfile
@@ -13,7 +12,7 @@ from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 from werkzeug.utils import secure_filename
 
 from crypto_utils import SecretEncryptionError
-from runtime_paths import get_runtime_paths
+from runtime_paths import get_runtime_paths, public_port
 from .engine import normalize_single_path
 from .scheduler import ScheduleTaskManager
 from .service import BeX5Runtime, BusyError
@@ -34,7 +33,7 @@ def allowed_origin(origin):
     try:
         parsed = urlsplit(origin)
         return (parsed.scheme == "http" and is_loopback(parsed.hostname)
-                and parsed.port in (int(os.environ.get("DEPLOY_PUBLIC_PORT", "5000")), 5173) and not parsed.username and not parsed.password)
+                and parsed.port in (public_port(), 5173) and not parsed.username and not parsed.password)
     except ValueError:
         return False
 

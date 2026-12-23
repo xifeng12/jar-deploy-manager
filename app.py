@@ -5,23 +5,46 @@ import shutil
 import subprocess
 import threading
 import logging
-import time
-import urllib.request
+import errno
+import sys
 import webbrowser
 from ipaddress import ip_address
+from werkzeug.serving import ThreadedWSGIServer
 from flask import Flask, request, jsonify, send_from_directory
 from flask_socketio import SocketIO, emit
 from deploy_service import DeployService, ScheduleTaskManager, build_jar_plan, validate_restart_items
 from crypto_utils import SecretEncryptionError, encrypt, is_encrypted
 from db import get_all_servers, add_server, update_server, delete_server, get_all_settings, set_settings, get_deploy_history
 from jar_names import normalize_jar_name, normalize_jar_names
-from runtime_paths import ensure_runtime_directories, get_runtime_paths, resource_dir
+from runtime_paths import ensure_runtime_directories, get_runtime_paths, public_port, resource_dir
 from bex5.routes import register_bex5
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.urandom(24)
 app.config["TEMPLATES_AUTO_RELOAD"] = True
-PUBLIC_PORT = int(os.environ.get("DEPLOY_PUBLIC_PORT", "5000"))
+
+
+class LocalServer(ThreadedWSGIServer):
+    # Windows can otherwise bind an address already owned by another application.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        try:
+            super().server_bind()
+        except OSError as error:
+            host, port = self.server_address
+            if not port or error.errno != errno.EADDRINUSE:
+                raise
+            print(f"端口 {port} 已被占用，自动分配空闲端口", flush=True)
+            self.server_address = (host, 0)
+            super().server_bind()
+
+
+if __name__ == "__main__":
+    server = LocalServer("127.0.0.1", public_port(), app)
+    os.environ["DEPLOY_PUBLIC_PORT"] = str(server.server_port)
+
+PUBLIC_PORT = public_port()
 socketio = SocketIO(
     app,
     cors_allowed_origins=[f"http://{host}:{port}"
@@ -514,16 +537,9 @@ def add_no_cache(response):
     return response
 
 
-def _open_browser_when_ready():
-    for _ in range(50):
-        try:
-            with urllib.request.urlopen("http://127.0.0.1:5000/api/health", timeout=1):
-                webbrowser.open("http://127.0.0.1:5000")
-                return
-        except OSError:
-            time.sleep(0.1)
-
-
 if __name__ == "__main__":
-    threading.Thread(target=_open_browser_when_ready, daemon=True).start()
-    socketio.run(app, host="127.0.0.1", port=5000, debug=False, use_reloader=False, allow_unsafe_werkzeug=True)
+    url = f"http://127.0.0.1:{PUBLIC_PORT}"
+    print(f"部署管理平台 {url}", flush=True)
+    if "--no-browser" not in sys.argv[1:]:
+        threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+    server.serve_forever()

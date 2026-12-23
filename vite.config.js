@@ -2,6 +2,8 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { resolve } from 'node:path';
 
+const backend = `127.0.0.1:${process.env.DEPLOY_PORT || 18527}`;
+
 export default defineConfig({
   root: 'frontend',
   base: '/static/react/',
@@ -24,10 +26,10 @@ export default defineConfig({
   },
   server: {
     proxy: {
-      '/api': { target: 'http://127.0.0.1:5000', changeOrigin: true },
-      '/static': { target: 'http://127.0.0.1:5000', changeOrigin: true },
+      '/api': { target: `http://${backend}`, changeOrigin: true },
+      '/static': { target: `http://${backend}`, changeOrigin: true },
       '/socket.io': {
-        target: 'ws://127.0.0.1:5000',
+        target: `ws://${backend}`,
         changeOrigin: true,
         ws: true
       }

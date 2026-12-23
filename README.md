@@ -1,13 +1,14 @@
 # 部署管理平台（JAR + BeX5）
 
-本地部署工具，提供“JAR 后端”和“BeX5 更新”两个功能区。WSL 版默认监听 `http://127.0.0.1:5000`，各功能区的配置、日志、取消信号和定时任务独立。
+本地部署工具，提供“JAR 后端”和“BeX5 更新”两个功能区。程序优先使用 `http://127.0.0.1:18527`。如果端口已被占用，系统会分配空闲端口。程序会在控制台显示实际地址，并自动在浏览器中打开。各功能区的配置、日志、取消信号和定时任务独立。
 
 ## 启动 WSL 版
 
 - Windows 双击 `F:\agent2\projects\deploy\start.bat`。脚本启动 Ubuntu-24.04 中的 `/home/deploy/start.sh` 并打开浏览器。
-- WSL 中运行 `cd /home/deploy && ./start.sh`。按 Ctrl+C 结束服务。
+- 同一运行目录下再次双击 `start.bat`，已有实例会用实际监听地址打开浏览器。即使端口自动切换，也不会重复启动服务或定时任务。
+- WSL 中运行 `cd /home/deploy && ./start.sh`。加上 `--no-browser` 可关闭自动打开浏览器的功能，`start.bat` 也支持此参数。按 Ctrl+C 结束服务。
 - WSL 版由 Rust（Axum）提供 HTTP 入口、静态资源、服务器登记、JAR 文件管理、本地日志和部署历史。SSH、JAR 部署与回滚、BeX5、定时任务和 Socket.IO 由同一进程树内的 Python 服务处理。
-- `DEPLOY_HOME` 指定运行数据目录，默认使用项目目录。`DEPLOY_PORT` 可更改本机端口。复制现有运行数据时，同时复制 `data/.config-key`，它用于解密 WSL 凭据。
+- `DEPLOY_HOME` 指定运行数据目录，默认使用项目目录。`DEPLOY_PORT` 可指定首选端口，被占用时同样自动切换。复制现有运行数据时，同时复制 `data/.config-key`，它用于解密 WSL 凭据。
 
 ## Windows 便携版
 

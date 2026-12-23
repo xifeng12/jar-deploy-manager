@@ -37,6 +37,10 @@ class RuntimePaths:
         return self.logs / "bex5"
 
 
+def public_port() -> int:
+    return int(os.environ.get("DEPLOY_PUBLIC_PORT") or os.environ.get("DEPLOY_PORT") or "18527")
+
+
 def resource_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
