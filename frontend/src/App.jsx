@@ -1,4 +1,11 @@
 import { useEffect, useId, useRef, useState } from 'react';
+import { Theme } from '@astryxdesign/core/theme';
+import { neutralTheme } from '@astryxdesign/theme-neutral/built';
+import { Badge } from '@astryxdesign/core/Badge';
+import { Button } from '@astryxdesign/core/Button';
+import { IconButton } from '@astryxdesign/core/IconButton';
+import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
+import { Tab, TabList } from '@astryxdesign/core/TabList';
 import BeX5Panel from './BeX5Panel.jsx';
 import { Empty, Modal, ScheduleTimeInput, ToastContext, ToastStack, normalizeScheduleTime } from './Ui.jsx';
 
@@ -76,7 +83,8 @@ export default function App() {
   const [jars, setJars] = useState([]);
   const [selectedJars, setSelectedJars] = useState(new Set());
   const [serverSearch, setServerSearch] = useState('');
-  const [logs, setLogs] = useState([{ message: '等待部署...', level: 'info', empty: true }]);
+  const [connected, setConnected] = useState(false);
+  const [logs, setLogs] = useState([]);
   const [history, setHistory] = useState([]);
   const [settings, setSettings] = useState({});
   const [settingsError, setSettingsError] = useState('');
@@ -142,9 +150,12 @@ export default function App() {
     if (!window.io) return;
     const socket = window.io();
     socket.on('connect', () => {
-      addLog('已连接到部署服务', 'info');
+      setConnected(true);
+      addLog('已连接到部署服务', 'success');
       loadOperationStatus().catch((error) => toast(error.message, 'error'));
     });
+    socket.on('disconnect', () => setConnected(false));
+    socket.on('connect_error', () => setConnected(false));
     socket.on('log', (data) => addLog(data.message, data.level));
     socket.on('operation_started', (data) => {
       operationVersionRef.current++;
@@ -195,10 +206,8 @@ export default function App() {
   }
 
   function addLog(message, level = 'info') {
-    setLogs((items) => [
-      ...items.filter((item) => !item.empty),
-      { message, level }
-    ]);
+    const time = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    setLogs((items) => [...items, { message, level, time }]);
   }
 
   function applyOperationStatus(data) {
@@ -898,7 +907,6 @@ export default function App() {
     findServersForJar(name).map((server) => server.ip)
   )));
   const allJarsSelected = currentJarNames.length > 0 && selectedJarNames.length === currentJarNames.length;
-  const selectedInfo = `已选: ${selectedServers.size} 服务器, ${selectedJarNames.length} JAR包`;
   const jarOptions = Array.from(new Set([
     ...jars.map((jar) => jar.name),
     ...servers.flatMap((server) => (server.jars || []).map(getJarName))
@@ -911,199 +919,210 @@ export default function App() {
 
   const content = (
     <div className="deployment-app">
-      <nav className="navbar navbar-expand-lg navbar-dark deployment-navbar">
+      <header className="deployment-navbar">
         <div className="container">
-          <div className="d-flex align-items-center navbar-brand-group">
-            <span className="brand-icon-badge" aria-hidden="true"><i className="bi bi-rocket-takeoff" /></span>
-            <span className="navbar-brand mb-0 h1">部署管理平台</span>
+          <div className="brand">
+            <svg width="36" height="36" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+              <rect width="36" height="36" rx="10" fill="#355CF6" />
+              <path d="m7 23 11 6 11-6M7 18l11 6 11-6" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+              <path d="m7 13 11-6 11 6-11 6z" fill="white" stroke="white" strokeWidth="1.5" strokeLinejoin="round" />
+            </svg>
+            部署管理平台
           </div>
-          <div className="workspace-nav" aria-label="功能区切换">
-            <button type="button" aria-pressed={activeWorkspace === 'jar'} className={activeWorkspace === 'jar' ? 'active' : ''} onClick={() => setActiveWorkspace('jar')}><i className="bi bi-box-seam" aria-hidden="true" /> JAR 后端</button>
-            <button type="button" aria-pressed={activeWorkspace === 'bex5'} className={activeWorkspace === 'bex5' ? 'active' : ''} onClick={() => { setBex5Visited(true); setActiveWorkspace('bex5'); }}><i className="bi bi-window" aria-hidden="true" /> BeX5 更新</button>
-          </div>
-          <div className="d-flex align-items-center gap-2">
-            <button id="darkModeToggle" aria-label="深色模式" aria-pressed={darkMode} onClick={() => setDarkMode((value) => !value)} title="切换深色模式">
-              <i className={`bi ${darkMode ? 'bi-sun' : 'bi-moon-stars'}`} aria-hidden="true" />
-            </button>
-            <button className="btn btn-sm nav-ghost-btn" onClick={() => {
-              if (activeWorkspace === 'jar') {
-                setSettingsError('');
-                setSettingsOpen(true);
-              } else {
-                setBex5SettingsOpen(true);
-              }
-            }}>
-              <i className="bi bi-gear" aria-hidden="true" /> {activeWorkspace === 'jar' ? 'JAR 设置' : 'BeX5 设置'}
-            </button>
+          <SegmentedControl className="workspace-nav" label="功能区切换" size="lg" value={activeWorkspace} onChange={(value) => {
+            if (value === 'bex5') setBex5Visited(true);
+            setActiveWorkspace(value);
+          }}>
+            <SegmentedControlItem value="jar" label="JAR 后端" icon={<i className="bi bi-box-seam" aria-hidden="true" />} />
+            <SegmentedControlItem value="bex5" label="BeX5 更新" icon={<i className="bi bi-window" aria-hidden="true" />} />
+          </SegmentedControl>
+          <div className="nav-tools">
+            <IconButton id="darkModeToggle" label="深色模式" aria-pressed={darkMode} variant="ghost" size="lg"
+              icon={<i className={`bi ${darkMode ? 'bi-sun' : 'bi-moon-stars'}`} aria-hidden="true" />}
+              onClick={() => setDarkMode((value) => !value)} />
+            <Button label={activeWorkspace === 'jar' ? 'JAR 设置' : 'BeX5 设置'} variant="secondary" size="lg"
+              icon={<i className="bi bi-gear" aria-hidden="true" />} onClick={() => {
+                if (activeWorkspace === 'jar') {
+                  setSettingsError('');
+                  setSettingsOpen(true);
+                } else {
+                  setBex5SettingsOpen(true);
+                }
+              }} />
           </div>
         </div>
-      </nav>
+      </header>
 
       <main className="container app-main" hidden={activeWorkspace !== 'jar'}>
-        <div className="main-layout">
-          <aside className="left-col">
-            <section className="card mb-4">
-              <div className="card-header d-flex justify-content-between align-items-center">
-                <span><span className="section-icon server"><i className="bi bi-hdd-network" /></span>服务器列表 <span className="section-count">{visibleServers.length}台</span></span>
-                <div>
-                  <button className="btn btn-sm btn-outline-success me-1" onClick={testAllServers}><i className="bi bi-wifi" /> 全测</button>
-                  <button className="btn btn-sm btn-outline-primary" onClick={() => openServerModal()}><i className="bi bi-plus-lg" /> 添加</button>
-                </div>
+        <div className="main-layout" data-panel={activeTab}>
+          <section className="card servers-card">
+            <div className="card-header">
+              <h2><i className="bi bi-hdd-stack" aria-hidden="true" />服务器列表 <Badge label={visibleServers.length} /></h2>
+              <div className="header-actions">
+                <Button label="全部测试" variant="ghost" icon={<i className="bi bi-wifi" aria-hidden="true" />} onClick={testAllServers} />
+                <Button label="添加" variant="secondary" icon={<i className="bi bi-plus-lg" aria-hidden="true" />} onClick={() => openServerModal()} />
               </div>
-              <div className="card-body">
-                <div className="server-search-wrap">
-                  <i className="bi bi-search server-search-icon" />
-                  <input className="server-search-input" ref={serverSearchRef} aria-label="搜索服务器" value={serverSearch} onChange={(e) => setServerSearch(e.target.value)} placeholder="搜索 名称 / IP / JAR / 脚本..." />
-                  {serverSearch && <button type="button" className="server-search-clear" aria-label="清空搜索" onClick={() => {
-                    setServerSearch('');
-                    serverSearchRef.current.focus();
-                  }}><i className="bi bi-x-lg" aria-hidden="true" /></button>}
-                </div>
-                <div className="scroll-pane server-pane">
-                  {visibleServers.length === 0 ? <Empty icon="bi-hdd-network" text="暂无服务器，请点击添加" /> : visibleServers.map((server) => (
-                    <div key={server.ip} className={`server-item ${selectedServers.has(server.ip) ? 'selected' : ''}`} data-status={server._status || ''} onClick={() => toggleServer(server)}>
-                      <div className="d-flex justify-content-between align-items-center">
-                        <div className="d-flex align-items-center gap-2">
-                          <input type="checkbox" className="form-check-input" checked={selectedServers.has(server.ip)} onChange={() => toggleServer(server)} onClick={(e) => e.stopPropagation()} />
-                          <span className="server-identity">
-                            <span className="server-name-label">{server.name || '未命名服务器'}</span>
-                            <span className="ip-label">{server.ip}</span>
-                          </span>
-                          {server._status && <span className={`badge ${server._status === 'ok' ? 'bg-success' : server._status === 'testing' ? 'bg-warning text-dark' : 'bg-danger'}`}>{server._status === 'ok' ? '在线' : server._status === 'testing' ? '测试中' : '离线'}</span>}
-                        </div>
-                        <div className="d-flex gap-1">
-                          <ActionIcon type="restart" icon="bi-arrow-repeat" title="重启该服务器所有服务" onClick={(e) => { e.stopPropagation(); restartServer(server); }} />
-                          <ActionIcon type="wifi" icon="bi-wifi" title="测试连接" onClick={(e) => { e.stopPropagation(); testConnection(server.ip); }} />
-                          <ActionIcon type="edit" icon="bi-pencil" title="编辑" onClick={(e) => { e.stopPropagation(); openServerModal(server); }} />
-                          <ActionIcon type="delete" icon="bi-trash3" title="删除" onClick={(e) => { e.stopPropagation(); deleteServerByIp(server.ip); }} />
-                        </div>
+            </div>
+            <div className="card-body">
+              <div className="server-search-wrap">
+                <i className="bi bi-search server-search-icon" />
+                <input className="server-search-input" ref={serverSearchRef} aria-label="搜索服务器" value={serverSearch} onChange={(e) => setServerSearch(e.target.value)} placeholder="搜索服务器名称、IP、JAR 或脚本" />
+                {serverSearch && <button type="button" className="server-search-clear" aria-label="清空搜索" onClick={() => {
+                  setServerSearch('');
+                  serverSearchRef.current.focus();
+                }}><i className="bi bi-x-lg" aria-hidden="true" /></button>}
+              </div>
+              <div className="scroll-pane server-pane">
+                {visibleServers.length === 0 ? <Empty icon="bi-hdd-network" text={serverSearch.trim() ? '没有匹配的服务器' : '暂无服务器，请点击添加'} /> : visibleServers.map((server) => (
+                  <div key={server.ip} className={`server-item ${selectedServers.has(server.ip) ? 'selected' : ''}`} data-status={server._status || ''} onClick={() => toggleServer(server)}>
+                    <div className="d-flex justify-content-between align-items-center">
+                      <div className="d-flex align-items-center gap-2">
+                        <input type="checkbox" className="form-check-input" aria-label={`选择服务器 ${server.ip}`} checked={selectedServers.has(server.ip)} onChange={() => toggleServer(server)} onClick={(e) => e.stopPropagation()} />
+                        <span className="server-identity">
+                          <span className="server-name-label" title={server.name}>{server.name || '未命名服务器'}</span>
+                          <span className="ip-label">{server.ip}</span>
+                        </span>
+                        {server._status && <Badge variant={server._status === 'ok' ? 'success' : server._status === 'testing' ? 'warning' : 'error'}
+                          label={server._status === 'ok' ? '在线' : server._status === 'testing' ? '测试中' : '离线'} />}
                       </div>
-                      {(server.jars || []).length > 0 && (
-                        <div className="server-jars">
-                          {(server.visibleJars || server.jars || []).map((jar) => {
-                            const name = getJarName(jar);
-                            const hasFile = jars.some((file) => file.name === name);
-                            return (
-                              <div key={name} className="server-jar-row" role="button" tabIndex={0} onClick={(e) => { e.stopPropagation(); restartJar(server.ip, name); }} onKeyDown={(e) => { if (e.key === 'Enter') restartJar(server.ip, name); }}>
-                                <i className="bi bi-arrow-repeat jar-restart-icon" />
+                      <div className="d-flex gap-1">
+                        <ActionIcon type="restart" icon="bi-arrow-repeat" title="重启该服务器所有服务" onClick={(e) => { e.stopPropagation(); restartServer(server); }} />
+                        <ActionIcon type="wifi" icon="bi-wifi" title="测试连接" onClick={(e) => { e.stopPropagation(); testConnection(server.ip); }} />
+                        <ActionIcon type="edit" icon="bi-pencil" title="编辑" onClick={(e) => { e.stopPropagation(); openServerModal(server); }} />
+                        <ActionIcon type="delete" icon="bi-trash3" title="删除" onClick={(e) => { e.stopPropagation(); deleteServerByIp(server.ip); }} />
+                      </div>
+                    </div>
+                    {(server.jars || []).length > 0 && (
+                      <div className="server-jars">
+                        {(server.visibleJars || server.jars || []).map((jar) => {
+                          const name = getJarName(jar);
+                          const hasFile = jars.some((file) => file.name === name);
+                          return (
+                            <div key={name} className="server-jar-row">
+                              <button type="button" className="jar-restart" title={`重启 ${name}`} onClick={(e) => { e.stopPropagation(); restartJar(server.ip, name); }}>
+                                <i className="bi bi-arrow-repeat" aria-hidden="true" />
                                 <span className="jar-name-text">{name}</span>
                                 <span className={`jar-local-tag ${hasFile ? 'has' : 'missing'}`}>{hasFile ? '本地有' : '本地无'}</span>
-                                <button type="button" className="jar-row-action" title="下载日志" onClick={(e) => { e.stopPropagation(); openLogDownload(server.ip, name); }}>
-                                  <i className="bi bi-file-earmark-arrow-down" />
-                                </button>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </section>
-
-            <section className="card mb-4">
-              <div className="card-header jar-list-header d-flex justify-content-between align-items-center">
-                <span><span className="section-icon jar"><i className="bi bi-box-seam" /></span>JAR包列表 <span className="section-count">{jars.length}个</span></span>
-                <div className="d-flex align-items-center gap-1 jar-header-actions">
-                  {uploading && <span className="upload-progress"><span className="spinner-border text-primary" />{uploadText || '上传中...'}</span>}
-                  <button type="button" className="btn btn-sm btn-outline-secondary" disabled={!jars.length} onClick={toggleAllJars}>{allJarsSelected ? '取消全选' : '全选'}</button>
-                  <button type="button" className="btn btn-sm btn-outline-danger" disabled={!selectedJarNames.length} onClick={deleteSelectedJars}><i className="bi bi-trash3" /> 删除选中{selectedJarNames.length ? `(${selectedJarNames.length})` : ''}</button>
-                  <button className="btn btn-sm btn-outline-primary" onClick={() => fileInputRef.current?.click()}><i className="bi bi-upload" /> 上传</button>
-                </div>
-                <input ref={fileInputRef} type="file" hidden multiple accept=".jar" onChange={async (e) => { await uploadFiles(e.target.files); e.target.value = ''; }} />
-              </div>
-              <div className="card-body scroll-pane jar-pane" onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); uploadFiles(e.dataTransfer.files); }}>
-                <button className="drop-zone" onClick={() => fileInputRef.current?.click()}>
-                  <i className="bi bi-cloud-upload" />
-                  <span>拖拽 JAR 包到此处，或点击上传</span>
-                </button>
-                {jars.map((jar) => {
-                  const related = servers.filter((server) => (server.jars || []).some((item) => getJarName(item) === jar.name));
-                  return (
-                    <div key={jar.name} className={`jar-item ${selectedJars.has(jar.name) ? 'selected' : ''}`} onClick={() => toggleSet(setSelectedJars, jar.name)}>
-                      <input type="checkbox" className="form-check-input" checked={selectedJars.has(jar.name)} onChange={() => toggleSet(setSelectedJars, jar.name)} onClick={(e) => e.stopPropagation()} />
-                      <div className="flex-grow-1 overflow-hidden">
-                        <div className="jar-name text-truncate">{jar.name}</div>
-                        <div className="jar-meta">{formatSize(jar.size)} · {related.length ? related.map((server) => server.ip).join(', ') : '未关联服务器'}</div>
+                              </button>
+                              <button type="button" className="jar-row-action" title="下载日志" onClick={(e) => { e.stopPropagation(); openLogDownload(server.ip, name); }}>
+                                <i className="bi bi-file-earmark-arrow-down" />
+                              </button>
+                            </div>
+                          );
+                        })}
                       </div>
-                      <ActionIcon type="restart" icon="bi-arrow-repeat" title="重启关联服务" onClick={(e) => { e.stopPropagation(); restartJarForFile(jar.name); }} />
-                      <ActionIcon type="delete" icon="bi-trash3" title="删除JAR" onClick={(e) => { e.stopPropagation(); deleteJar(jar.name); }} />
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </section>
+
+          <section className="card jars-card">
+            <div className="card-header">
+              <h2><i className="bi bi-box-seam" aria-hidden="true" />JAR 包列表 <Badge label={jars.length} /></h2>
+              <div className="header-actions">
+                <Button label={allJarsSelected ? '取消全选' : '全选'} variant="ghost" isDisabled={!jars.length} onClick={toggleAllJars} />
+                <Button label={selectedJarNames.length ? `删除选中 (${selectedJarNames.length})` : '删除选中'} variant="ghost" className="delete-selected"
+                  icon={<i className="bi bi-trash3" aria-hidden="true" />} isDisabled={!selectedJarNames.length} onClick={deleteSelectedJars} />
+                <Button label="上传" variant="primary" icon={<i className="bi bi-upload" aria-hidden="true" />} isDisabled={uploading} onClick={() => fileInputRef.current?.click()} />
+              </div>
+              <input ref={fileInputRef} type="file" hidden multiple accept=".jar" onChange={async (e) => { await uploadFiles(e.target.files); e.target.value = ''; }} />
+            </div>
+            <div className="card-body scroll-pane jar-pane" onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); uploadFiles(e.dataTransfer.files); }}>
+              <button type="button" className="drop-zone" disabled={uploading} onClick={() => fileInputRef.current?.click()}>
+                {uploading ? <><span className="spinner-border spinner-border-sm" />{uploadText || '上传中…'}</> : <>
+                  <i className="bi bi-cloud-arrow-up" aria-hidden="true" />
+                  <span>拖拽 JAR 包到此处，或<strong>点击上传</strong></span>
+                </>}
+              </button>
+              {jars.map((jar) => {
+                const related = servers.filter((server) => (server.jars || []).some((item) => getJarName(item) === jar.name));
+                return (
+                  <div key={jar.name} className={`jar-item ${selectedJars.has(jar.name) ? 'selected' : ''}`} onClick={() => toggleSet(setSelectedJars, jar.name)}>
+                    <input type="checkbox" className="form-check-input" aria-label={`选择 ${jar.name}`} checked={selectedJars.has(jar.name)} onChange={() => toggleSet(setSelectedJars, jar.name)} onClick={(e) => e.stopPropagation()} />
+                    <i className="bi bi-file-earmark-zip jar-file-icon" aria-hidden="true" />
+                    <div className="flex-grow-1 overflow-hidden">
+                      <div className="jar-name text-truncate" title={jar.name}>{jar.name}</div>
+                      <div className="jar-meta">{formatSize(jar.size)} · {related.length ? related.map((server) => server.ip).join(', ') : '未关联服务器'}</div>
+                    </div>
+                    <ActionIcon type="restart" icon="bi-arrow-repeat" title="重启关联服务" onClick={(e) => { e.stopPropagation(); restartJarForFile(jar.name); }} />
+                    <ActionIcon type="delete" icon="bi-trash3" title="删除JAR" onClick={(e) => { e.stopPropagation(); deleteJar(jar.name); }} />
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+          <section className="card control-card">
+            <div className="card-header panel-tabs-header">
+              <TabList role="tablist" aria-label="部署操作" size="lg" value={activeTab} onChange={(value) => value === 'scheduled' ? openScheduledTab() : setActiveTab(value)}>
+                <Tab id="deploy-tab" panelId="deploy-panel" value="deploy" icon={<i className="bi bi-play-circle" aria-hidden="true" />} label="部署控制" />
+                <Tab id="history-tab" panelId="history-panel" value="history" icon={<i className="bi bi-clock-history" aria-hidden="true" />} label="历史记录" />
+                <Tab id="scheduled-tab" panelId="scheduled-panel" value="scheduled" icon={<i className="bi bi-calendar-check" aria-hidden="true" />} label="定时任务"
+                  endContent={pendingScheduled > 0 ? <Badge label={pendingScheduled} variant="info" /> : null} />
+              </TabList>
+              <span className="operation-progress me-3" role="status">{busy && <><span className="spinner-border spinner-border-sm" aria-hidden="true" />任务执行中</>}</span>
+            </div>
+
+            {activeTab === 'deploy' && (
+              <div className="tab-panel deploy-panel" role="tabpanel" id="deploy-panel" aria-labelledby="deploy-tab">
+                <div className="log-header">
+                  <span><i className="bi bi-terminal" aria-hidden="true" />部署日志</span>
+                  <span className="log-connection" data-connected={connected}>{connected ? '已连接' : '未连接'}</span>
+                  <div className="log-header-actions">
+                    <button type="button" onClick={openLogHistory} title="查看本地日志"><i className="bi bi-clock-history" aria-hidden="true" /> 历史</button>
+                    <button type="button" onClick={() => setLogs([])} title="清空日志" aria-label="清空日志"><i className="bi bi-trash3" aria-hidden="true" /></button>
+                  </div>
+                </div>
+                <div className="log-container" ref={logRef} tabIndex={0} aria-label="部署日志" role="log">
+                  {logs.length ? logs.map((log, index) => <div key={index} className={`log-entry log-${log.level}`}>
+                    {log.time && <time>{log.time}</time>}{log.message}
+                  </div>) : <div className="log-info">等待部署…</div>}
+                </div>
+                <div className="deploy-actions">
+                  <span className="selected-info">已选 <strong>{selectedServers.size}</strong> 台服务器 <span>·</span> <strong>{selectedJarNames.length}</strong> 个 JAR 包</span>
+                  <div className="header-actions">
+                    {busyAction === 'deploy' && <Button variant="destructive" size="lg" label="停止部署" icon={<i className="bi bi-stop-circle" aria-hidden="true" />} onClick={stopDeploy} />}
+                    <Button variant="secondary" size="lg" label="重启服务" icon={<i className="bi bi-arrow-repeat" aria-hidden="true" />} isDisabled={busy || !selectedServers.size || !selectedJars.size} onClick={startRestart} />
+                    <Button variant="primary" size="lg" label="开始部署" icon={<i className="bi bi-rocket-takeoff" aria-hidden="true" />} isDisabled={busy || !selectedServers.size || !selectedJars.size} onClick={startDeploy} />
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {activeTab === 'history' && (
+              <div className="card-body scroll-pane history-pane tab-panel" role="tabpanel" id="history-panel" aria-labelledby="history-tab">
+                {!history.length ? <Empty icon="bi-clock-history" text="暂无历史记录" /> : history.slice(0, 30).map((row) => {
+                  const isOk = ['done', 'restart', 'completed'].includes(String(row.status || '').split(':').pop());
+                  return (
+                    <div className={`list-group-item history-card ${isOk ? 'is-ok' : 'is-fail'}`} key={row.id || row.created_at}>
+                      <div className="d-flex justify-content-between align-items-center mb-1">
+                        <strong className={isOk ? 'text-success' : 'text-danger'}>
+                          <i className={`bi ${isOk ? 'bi-check-circle-fill' : 'bi-x-circle-fill'} me-1`} aria-hidden="true" />
+                          {row.status}
+                        </strong>
+                        <small className="text-muted">{row.created_at || ''}</small>
+                      </div>
+                      <div className="small text-muted">服务器: {(row.servers || []).join(', ') || '-'}</div>
+                      <div className="small text-muted">JAR: {(row.jars || []).join(', ') || '-'}</div>
+                      <div className="small history-summary">成功 {row.success_count}，失败 {row.fail_count}，耗时 {row.duration_seconds || 0}s</div>
                     </div>
                   );
                 })}
               </div>
-            </section>
-          </aside>
+            )}
 
-          <section className="right-col">
-            <div className="card mb-4">
-              <div className="card-header panel-tabs-header d-flex justify-content-between align-items-center p-0">
-                <ul className="nav nav-tabs card-header-tabs px-3">
-                  <TabButton id="deploy" activeTab={activeTab} setActiveTab={setActiveTab} icon="bi-play-circle" label="部署控制" />
-                  <TabButton id="history" activeTab={activeTab} setActiveTab={setActiveTab} icon="bi-clock-history" label="历史记录" />
-                  <TabButton id="scheduled" activeTab={activeTab} setActiveTab={setActiveTab} icon="bi-calendar-check" label="定时任务" badge={pendingScheduled} onClick={openScheduledTab} />
-                </ul>
-                <span className="operation-progress me-3" role="status">{busy && <><span className="spinner-border spinner-border-sm" aria-hidden="true" />任务执行中</>}</span>
-              </div>
-
-              {activeTab === 'deploy' && (
-                <div className="tab-panel deploy-panel">
-                  <div className="log-header">
-                    <span><i className="bi bi-terminal me-1" />部署日志</span>
-                    <div className="log-header-actions">
-                      <button className="btn btn-sm py-0 px-2 log-clear" onClick={openLogHistory} title="查看本地日志"><i className="bi bi-clock-history me-1" />历史</button>
-                      <button className="btn btn-sm py-0 px-2 log-clear" onClick={() => setLogs([])} title="清空日志" aria-label="清空日志"><i className="bi bi-trash3" /></button>
-                    </div>
-                  </div>
-                  <div className="log-container" ref={logRef}>
-                    {logs.every((log) => log.empty) ? <Empty icon="bi-terminal" text="等待部署..." /> : logs.map((log, index) => <div key={index} className={`log-entry log-${log.level}`}>{log.message}</div>)}
-                  </div>
-                  <div className="card-body deploy-actions">
-                    <span className="selected-info">{selectedInfo}</span>
-                    <div className="d-flex gap-2">
-                      {busyAction === 'deploy' && <button className="btn btn-outline-danger" onClick={stopDeploy}><i className="bi bi-stop-circle me-1" />停止部署</button>}
-                      <button className="btn btn-warning" disabled={busy || !selectedServers.size || !selectedJars.size} onClick={startRestart}><i className="bi bi-arrow-repeat me-1" />重启服务</button>
-                      <button className="btn btn-primary" disabled={busy || !selectedServers.size || !selectedJars.size} onClick={startDeploy}><i className="bi bi-rocket-takeoff me-1" />开始部署</button>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {activeTab === 'history' && (
-                <div className="card-body scroll-pane history-pane tab-panel">
-                  {!history.length ? <Empty icon="bi-clock-history" text="暂无历史记录" /> : history.slice(0, 30).map((row) => {
-                    const isOk = ['done', 'restart', 'completed'].includes(String(row.status || '').split(':').pop());
-                    return (
-                      <div className={`list-group-item history-card ${isOk ? 'is-ok' : 'is-fail'}`} key={row.id || row.created_at}>
-                        <div className="d-flex justify-content-between align-items-center mb-1">
-                          <strong className={isOk ? 'text-success' : 'text-danger'}>
-                            <i className={`bi ${isOk ? 'bi-check-circle-fill' : 'bi-x-circle-fill'} me-1`} aria-hidden="true" />
-                            {row.status}
-                          </strong>
-                          <small className="text-muted">{row.created_at || ''}</small>
-                        </div>
-                        <div className="small text-muted">服务器: {(row.servers || []).join(', ') || '-'}</div>
-                        <div className="small text-muted">JAR: {(row.jars || []).join(', ') || '-'}</div>
-                        <div className="small history-summary">成功 {row.success_count}，失败 {row.fail_count}，耗时 {row.duration_seconds || 0}s</div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {activeTab === 'scheduled' && (
-                <ScheduledPanel
-                  draft={scheduleDraft}
-                  setDraft={setScheduleDraft}
-                  serverOptions={scheduleServerOptions}
-                  setScheduleServers={setScheduleServers}
-                  createScheduledTask={createScheduledTask}
-                  tasks={scheduledTasks}
-                  deleteScheduledTask={deleteScheduledTask}
-                />
-              )}
-            </div>
+            {activeTab === 'scheduled' && (
+              <ScheduledPanel
+                draft={scheduleDraft}
+                setDraft={setScheduleDraft}
+                serverOptions={scheduleServerOptions}
+                setScheduleServers={setScheduleServers}
+                createScheduledTask={createScheduledTask}
+                tasks={scheduledTasks}
+                deleteScheduledTask={deleteScheduledTask}
+              />
+            )}
           </section>
         </div>
       </main>
@@ -1115,7 +1134,7 @@ export default function App() {
           title="JAR 设置"
           icon="bi-gear"
           onClose={() => setSettingsOpen(false)}
-          footer={<><button className="btn btn-outline-secondary" onClick={() => setSettingsOpen(false)}>取消</button><button className="btn btn-primary" type="submit" form={settingsFormId} disabled={settingsSaving}>{settingsSaving ? '正在保存…' : '保存配置'}</button></>}
+          footer={<><Button variant="secondary" onClick={() => setSettingsOpen(false)} label="取消" /><Button variant="primary" type="submit" form={settingsFormId} isDisabled={settingsSaving} label={settingsSaving ? '正在保存…' : '保存配置'} /></>}
         >
           <div role="alert">{settingsError && <p className="alert alert-danger py-2">{settingsError}</p>}</div>
           <form id={settingsFormId} onSubmit={saveSettings}>
@@ -1144,7 +1163,7 @@ export default function App() {
           title={serverDraft.old_ip ? '编辑服务器' : '添加服务器'}
           icon="bi-server"
           onClose={() => setServerModalOpen(false)}
-          footer={<><button className="btn btn-danger me-auto" style={{ display: serverDraft.old_ip ? '' : 'none' }} onClick={() => deleteServerByIp(serverDraft.old_ip)}>删除</button><button className="btn btn-outline-secondary" onClick={() => setServerModalOpen(false)}>取消</button><button className="btn btn-primary" onClick={saveServer}>保存</button></>}
+          footer={<>{serverDraft.old_ip && <Button variant="destructive" className="me-auto" onClick={() => deleteServerByIp(serverDraft.old_ip)} label="删除" />}<Button variant="secondary" onClick={() => setServerModalOpen(false)} label="取消" /><Button variant="primary" onClick={saveServer} label="保存" /></>}
         >
           <div className="settings-grid mb-3">
             <label className="form-field">
@@ -1239,22 +1258,15 @@ export default function App() {
       {!(settingsOpen || bex5SettingsOpen || serverModalOpen || logHistoryOpen || logDownloadOpen) && <ToastStack />}
     </div>
   );
-  return <ToastContext.Provider value={toasts}>{content}</ToastContext.Provider>;
+  return (
+    <Theme theme={neutralTheme} mode={darkMode ? 'dark' : 'light'}>
+      <ToastContext.Provider value={toasts}>{content}</ToastContext.Provider>
+    </Theme>
+  );
 }
 
 function ActionIcon({ type, icon, title, onClick }) {
-  return <button className={`action-icon ${type}`} title={title} onClick={onClick}><i className={`bi ${icon}`} /></button>;
-}
-
-function TabButton({ id, activeTab, setActiveTab, icon, label, badge, onClick }) {
-  return (
-    <li className="nav-item">
-      <button className={`nav-link ${activeTab === id ? 'active' : ''}`} aria-pressed={activeTab === id} onClick={() => { setActiveTab(id); onClick?.(); }}>
-        <i className={`bi ${icon} me-1`} />{label}
-        {!!badge && <span className="badge bg-warning text-dark ms-1">{badge}</span>}
-      </button>
-    </li>
-  );
+  return <button className={`action-icon ${type}`} title={title} aria-label={title} onClick={onClick}><i className={`bi ${icon}`} /></button>;
 }
 
 function LocalLogHistoryModal({ files, viewLocalLog, onClose }) {
@@ -1344,7 +1356,7 @@ function ScheduledPanel({ draft, setDraft, serverOptions, setScheduleServers, cr
   const typeMap = { deploy: '部署', restart: '重启' };
 
   return (
-    <div className="tab-panel scheduled-panel">
+    <div className="tab-panel scheduled-panel" role="tabpanel" id="scheduled-panel" aria-labelledby="scheduled-tab">
       <div className="card-body scheduled-form">
         <div className="schedule-toolbar">
           <div className="schedule-type">
@@ -1354,7 +1366,7 @@ function ScheduledPanel({ draft, setDraft, serverOptions, setScheduleServers, cr
           <input className="form-control form-control-sm" aria-label="任务名称（可选）" value={draft.name} onChange={(e) => setDraft((data) => ({ ...data, name: e.target.value }))} placeholder="任务名称（可选）" />
           <input type="date" className="form-control form-control-sm date-input" aria-label="执行日期" value={draft.date} onChange={(e) => setDraft((data) => ({ ...data, date: e.target.value }))} />
           <ScheduleTimeInput className="form-control form-control-sm time-input" aria-label="执行时间（HH:MM）" value={draft.time} onChange={(e) => setDraft((data) => ({ ...data, time: e.target.value }))} />
-          <button className="btn btn-sm btn-primary" onClick={createScheduledTask}><i className="bi bi-plus-lg" /> 创建任务</button>
+          <Button variant="primary" label="创建任务" onClick={createScheduledTask} icon={<i className="bi bi-plus-lg" aria-hidden="true" />} />
         </div>
         <div className="row g-2">
           <div className="col-md-6">

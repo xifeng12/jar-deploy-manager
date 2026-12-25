@@ -9,12 +9,17 @@ export default defineConfig({
   base: '/static/react/',
   plugins: [react()],
   build: {
+    cssCodeSplit: false,
     outDir: '../static/react',
     emptyOutDir: true,
     rollupOptions: {
       input: resolve(__dirname, 'frontend/index.html'),
       output: {
         entryFileNames: 'app.js',
+        manualChunks(id) {
+          if (id.includes('/node_modules/@astryxdesign/')) return 'astryx';
+          if (/\/node_modules\/(react|react-dom|scheduler)\//.test(id)) return 'react';
+        },
         chunkFileNames: 'chunks/[name]-[hash].js',
         assetFileNames: (assetInfo) => (
           assetInfo.name && assetInfo.name.endsWith('.css')

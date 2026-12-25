@@ -1,9 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
+import { Badge } from '@astryxdesign/core/Badge';
+import { Button } from '@astryxdesign/core/Button';
+import { TabList, Tab } from '@astryxdesign/core/TabList';
 import { Empty, Modal, ScheduleTimeInput, normalizeScheduleTime } from './Ui.jsx';
 
 const modeNames = { 0: '连接测试', 1: '仅前端', 2: '仅模型', 3: '前端 + 模型', 4: '单文件' };
 const statusNames = { idle: '未开始', pending: '等待中', running: '执行中', completed: '已完成', failed: '失败', cancelled: '已取消', expired: '已过期' };
-const statusStyles = { completed: 'success', running: 'primary', pending: 'warning', failed: 'danger', cancelled: 'secondary', expired: 'secondary', idle: 'secondary' };
+const statusStyles = { completed: 'success', running: 'info', pending: 'warning', failed: 'error' };
 const initialConfig = { host: '', port: 22, user: 'root', password: '', configured: false };
 
 function newDraft() {
@@ -309,7 +312,7 @@ export default function BeX5Panel({ active, settingsOpen, onOpenSettings, onClos
     <main className="container app-main bex5-main" hidden={!active}>
       <div className="bex5-heading">
         <div><h1>BeX5 更新</h1><p>{config.configured ? `${config.host}:${config.port} · ${config.user}` : '配置服务器后，即可更新前端和模型'}</p></div>
-        <span className={`badge text-bg-${statusStyles[operation.status] || 'secondary'}`}>{operation.cancel_requested && busy ? '停止处理中' : statusNames[operation.status] || operation.status}</span>
+        <Badge variant={statusStyles[operation.status] || 'neutral'} label={operation.cancel_requested && busy ? '停止处理中' : statusNames[operation.status] || operation.status} />
       </div>
       {message && <div className={`alert alert-${message.type} bex5-message`} role={message.type === 'danger' ? 'alert' : 'status'}>{message.text}</div>}
       {operation.host_key && !busy && <section className="alert alert-warning" aria-label="SSH 主机身份确认">
@@ -322,54 +325,57 @@ export default function BeX5Panel({ active, settingsOpen, onOpenSettings, onClos
       {configLoaded && !config.configured && <div className="alert alert-info bex5-config-prompt">尚未配置 BeX5 服务器。<button type="button" className="btn btn-sm btn-outline-primary" onClick={onOpenSettings}>配置或导入旧配置</button></div>}
       <div className="bex5-layout">
         <section className="card bex5-controls">
-          <div className="card-header p-0">
-            <div className="nav nav-tabs card-header-tabs px-3" aria-label="BeX5 更新操作">
-              <button type="button" className={`nav-link ${tab === 'immediate' ? 'active' : ''}`} aria-pressed={tab === 'immediate'} onClick={() => setTab('immediate')}>立即更新</button>
-              <button type="button" className={`nav-link ${tab === 'scheduled' ? 'active' : ''}`} aria-pressed={tab === 'scheduled'} onClick={() => setTab('scheduled')}>定时任务{pending > 0 && <span className="badge bg-warning text-dark ms-1">{pending}</span>}</button>
-            </div>
+          <div className="card-header panel-tabs-header">
+            <TabList value={tab} onChange={setTab} size="lg" role="tablist" aria-label="BeX5 更新操作">
+              <Tab value="immediate" id="immediate-tab" label="立即更新" panelId="bex5-panel" icon={<i className="bi bi-play-circle" aria-hidden="true" />} />
+              <Tab value="scheduled" id="bex5-scheduled-tab" label="定时任务" panelId="bex5-panel" icon={<i className="bi bi-calendar-check" aria-hidden="true" />}
+                endContent={pending > 0 ? <Badge label={pending} variant="info" /> : null} />
+            </TabList>
           </div>
-          <form className="card-body" onSubmit={submit}>
-            {tab === 'scheduled' && <div className="bex5-schedule-fields">
-              <label className="form-field"><span>任务名称（可选）</span><input className="form-control" value={scheduled.name} disabled={submitting} placeholder="例如：夜间模型更新" onChange={(event) => setScheduled((value) => ({ ...value, name: event.target.value }))} /></label>
-              <label className="form-field" htmlFor="bex5-schedule-date">
-                <span>执行日期</span>
-                <input id="bex5-schedule-date" type="date" name="date" className="form-control date-input" value={scheduled.date} disabled={submitting} required onChange={(event) => setScheduled((value) => ({ ...value, date: event.target.value }))} />
-              </label>
-              <label className="form-field" htmlFor="bex5-schedule-time">
-                <span>执行时间（本机时间，HH:MM）</span>
-                <ScheduleTimeInput id="bex5-schedule-time" className="form-control" value={scheduled.time} disabled={submitting} onChange={(event) => setScheduled((value) => ({ ...value, time: event.target.value }))} />
-              </label>
+          <div role="tabpanel" id="bex5-panel" aria-labelledby={tab === 'scheduled' ? 'bex5-scheduled-tab' : 'immediate-tab'}>
+            <form className="card-body" onSubmit={submit}>
+              {tab === 'scheduled' && <div className="bex5-schedule-fields">
+                <label className="form-field"><span>任务名称（可选）</span><input className="form-control" value={scheduled.name} disabled={submitting} placeholder="例如：夜间模型更新" onChange={(event) => setScheduled((value) => ({ ...value, name: event.target.value }))} /></label>
+                <label className="form-field" htmlFor="bex5-schedule-date">
+                  <span>执行日期</span>
+                  <input id="bex5-schedule-date" type="date" name="date" className="form-control date-input" value={scheduled.date} disabled={submitting} required onChange={(event) => setScheduled((value) => ({ ...value, date: event.target.value }))} />
+                </label>
+                <label className="form-field" htmlFor="bex5-schedule-time">
+                  <span>执行时间（本机时间，HH:MM）</span>
+                  <ScheduleTimeInput id="bex5-schedule-time" className="form-control" value={scheduled.time} disabled={submitting} onChange={(event) => setScheduled((value) => ({ ...value, time: event.target.value }))} />
+                </label>
+              </div>}
+              <UpdateForm key={tab} draft={draft} onChange={tab === 'scheduled' ? setScheduled : setImmediate} prefix={`bex5-${tab}`} disabled={submitting || (busy && tab === 'immediate')} />
+              <div className="bex5-form-actions">
+                <Button type="submit" variant="primary" size="lg" isDisabled={submitting || !config.configured || !hasFiles(draft) || (busy && tab === 'immediate')}
+                  icon={<i className={`bi ${tab === 'scheduled' ? 'bi-calendar-check' : 'bi-play-fill'}`} aria-hidden="true" />}
+                  label={submitting ? '正在提交…' : tab === 'scheduled' ? '创建 BeX5 定时任务' : '开始 BeX5 更新'} />
+                {busy && <Button variant="destructive" size="lg" isDisabled={operation.cancel_requested} onClick={stop} label={operation.cancel_requested ? '正在停止…' : '停止 BeX5 任务'} />}
+              </div>
+            </form>
+            {tab === 'scheduled' && <div className="bex5-tasks">
+              <h2>任务列表</h2>
+              {!tasks.length ? <Empty icon="bi-calendar-check" text="暂无 BeX5 定时任务" /> : [...tasks].reverse().map((task) => (
+                <article className="bex5-task" key={task.id}>
+                  <div className="bex5-task-title"><strong>{task.name || `${modeNames[task.mode]}更新`}</strong><Badge variant={statusStyles[task.status] || 'neutral'} label={statusNames[task.status] || task.status} /></div>
+                  <p>{modeNames[task.mode]} · {task.scheduled_at.replace('T', ' ').slice(0, 16)}</p>
+                  {task.error && <p className="text-danger">{task.error}</p>}
+                  {task.waiting_since && task.status === 'pending' && <p>正在等待当前 BeX5 任务结束</p>}
+                  {task.status === 'pending' ? <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => taskAction(task, 'cancel')}>取消任务</button> : task.status !== 'running' && <button type="button" className="btn btn-sm btn-outline-danger" onClick={() => taskAction(task, 'delete')}>删除记录及上传文件</button>}
+                </article>
+              ))}
             </div>}
-            <UpdateForm key={tab} draft={draft} onChange={tab === 'scheduled' ? setScheduled : setImmediate} prefix={`bex5-${tab}`} disabled={submitting || (busy && tab === 'immediate')} />
-            <div className="bex5-form-actions">
-              <button type="submit" className="btn btn-primary" disabled={submitting || !config.configured || !hasFiles(draft) || (busy && tab === 'immediate')}>
-                <i className={`bi ${tab === 'scheduled' ? 'bi-calendar-check' : 'bi-play-fill'}`} aria-hidden="true" /> {submitting ? '正在提交…' : tab === 'scheduled' ? '创建 BeX5 定时任务' : '开始 BeX5 更新'}
-              </button>
-              {busy && <button type="button" className="btn btn-outline-danger" disabled={operation.cancel_requested} onClick={stop}>{operation.cancel_requested ? '正在停止…' : '停止 BeX5 任务'}</button>}
-            </div>
-          </form>
-          {tab === 'scheduled' && <div className="bex5-tasks">
-            <h2>任务列表</h2>
-            {!tasks.length ? <Empty icon="bi-calendar-check" text="暂无 BeX5 定时任务" /> : [...tasks].reverse().map((task) => (
-              <article className="bex5-task" key={task.id}>
-                <div className="bex5-task-title"><strong>{task.name || `${modeNames[task.mode]}更新`}</strong><span className={`badge text-bg-${statusStyles[task.status] || 'secondary'}`}>{statusNames[task.status] || task.status}</span></div>
-                <p>{modeNames[task.mode]} · {task.scheduled_at.replace('T', ' ').slice(0, 16)}</p>
-                {task.error && <p className="text-danger">{task.error}</p>}
-                {task.waiting_since && task.status === 'pending' && <p>正在等待当前 BeX5 任务结束</p>}
-                {task.status === 'pending' ? <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => taskAction(task, 'cancel')}>取消任务</button> : task.status !== 'running' && <button type="button" className="btn btn-sm btn-outline-danger" onClick={() => taskAction(task, 'delete')}>删除记录及上传文件</button>}
-              </article>
-            ))}
-          </div>}
+          </div>
         </section>
         <section className="card bex5-log-card" aria-label="BeX5 运行日志">
-          <div className="card-header bex5-log-heading"><span><i className="bi bi-terminal me-2" aria-hidden="true" />BeX5 运行日志</span><small>{connected ? '实时连接' : '定时同步'}</small></div>
+          <div className="log-header"><span><i className="bi bi-terminal me-2" aria-hidden="true" />BeX5 运行日志</span><small className="log-connection" data-connected={connected}>{connected ? '实时连接' : '定时同步'}</small></div>
           <div className="bex5-operation-summary" role="status"><strong>{operation.scope || '等待操作'}</strong><span>{busy ? '更新结束前请保持应用运行' : operation.error || (operation.status === 'completed' ? '本次操作已完成' : '日志与 JAR 更新独立显示')}</span></div>
           <div className="log-container bex5-logs" ref={logRef}>
             {!operation.logs.length ? <Empty icon="bi-terminal" text="等待 BeX5 操作日志" /> : operation.logs.map((entry) => <div className={`log-entry log-${entry.level}`} key={entry.id}>{entry.message}</div>)}
           </div>
         </section>
       </div>
-      {settingsOpen && <Modal title="BeX5 设置" icon="bi-gear" onClose={onCloseSettings} footer={<><button className="btn btn-outline-secondary" onClick={onCloseSettings}>关闭</button><button className="btn btn-primary" disabled={saving || busy} onClick={saveConfig}>{saving ? '正在保存…' : '保存 BeX5 配置'}</button></>}>
+      {settingsOpen && <Modal title="BeX5 设置" icon="bi-gear" onClose={onCloseSettings} footer={<><Button variant="secondary" onClick={onCloseSettings} label="关闭" /><Button variant="primary" isDisabled={saving || busy} onClick={saveConfig} label={saving ? '正在保存…' : '保存 BeX5 配置'} /></>}>
         <div role="alert">{settingsMessage && <p className={`alert alert-${settingsMessage.type}`}>{settingsMessage.text}</p>}</div>
         {busy && <div className="alert alert-info">BeX5 任务执行期间暂不能修改连接配置。</div>}
         <div className="settings-grid">

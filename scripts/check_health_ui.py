@@ -97,21 +97,21 @@ def main():
 
         with page.expect_response("**/api/test-connection"):
             server.get_by_title("测试连接", exact=True).click()
-        expect(server.locator(".badge")).to_have_text("测试中")
+        expect(server.locator(".astryx-badge")).to_have_text("测试中")
         first = connection_requests[-1]
         with page.expect_response("**/api/test-connection"):
             server.get_by_title("测试连接", exact=True).click()
         second = connection_requests[-1]
         assert first["request_id"] != second["request_id"]
         page.evaluate("data => window.__emit('test_result', data)", {**first, "result": {"success": True, "message": "连接成功"}})
-        expect(server.locator(".badge")).to_have_text("测试中")
+        expect(server.locator(".astryx-badge")).to_have_text("测试中")
         page.evaluate("data => window.__emit('test_result', data)", {**second, "result": {"success": False, "message": "SSH认证失败"}})
-        expect(server.locator(".badge")).to_have_text("离线")
+        expect(server.locator(".astryx-badge")).to_have_text("离线")
         page.screenshot(path=output / f"{args.label}-connection-failed.png", full_page=True)
         with page.expect_response("**/api/test-connection"):
             server.get_by_title("测试连接", exact=True).click()
         page.evaluate("data => window.__emit('test_result', data)", {**connection_requests[-1], "result": {"success": True, "message": "连接成功"}})
-        expect(server.locator(".badge")).to_have_text("在线")
+        expect(server.locator(".astryx-badge")).to_have_text("在线")
 
         page.get_by_role("button", name="全选", exact=True).click()
         with page.expect_response("**/api/restart"):
@@ -136,7 +136,7 @@ def main():
         page.evaluate("data => window.__emit('operation_done', data)", operation)
         expect(deploy_button).to_be_enabled()
         expect(page.locator(".deploy-actions button").filter(has_text="停止部署")).to_have_count(0)
-        page.get_by_role("button", name="历史记录").click()
+        page.get_by_role("tab", name="历史记录").click()
         expect(page.locator(".history-pane")).to_contain_text("成功 0，失败 1")
         page.screenshot(path=output / f"{args.label}-history.png", full_page=True)
         assert errors == [], errors
