@@ -1,5 +1,7 @@
 # JAR 与 BeX5 桌面 UI 修复复验
 
+> 后续 Windows 实包验证发现，下面的模拟接口结果遗漏了定时任务的 JAR 归属错误。最新结论见文末 [v0.2.3 候选包复验](#windows-便携版-v023-候选包复验)。
+
 2026-12-26 · 四项全部通过。基线 [b1ba179](https://github.com/xifeng12/jar-deploy-manager/commit/b1ba17948a4f529e90109a3b0cddeb957b3a6c8e)，实现 [fdfa0e4](https://github.com/xifeng12/jar-deploy-manager/commit/fdfa0e4aa7fb2a30485c6fa03dd995bce8a41241)，交付分支 `fix/ui-acceptance-b1ba179`。
 
 按项目 [DESIGN.md](../DESIGN.md) 和 [codex-control UI 验收规则](https://github.com/xifeng12/codex-control/blob/4b8d14d8095323ad43ebe1d7fcb3392792ee8672/playbooks/ui-visual-and-interaction-acceptance.md#ui-acceptance-gate) 复核初验失败项。实现包含三个前端源文件、三个回归脚本及两份随应用交付的静态文件。推送前核对了全部八个文件的 Git 对象哈希，均与浏览器复验版本一致。
@@ -22,3 +24,22 @@ Chromium 159.0.8154.6、Playwright 1.65.2，桌面浅色和深色，模拟 HTTP 
 - 静态文件 SHA-256 为 `app.js` 的 `489edb816f18f4568a5a4968b13d21789ad8ac7341bdff9acbfe7b4e5e41cddd` 和 `app.css` 的 `ac2d183addfea2c01ecde04487907d5c3bc642b25916cde4e73225a42cd5dbc0`。
 
 本次止于修复分支交付，不合并、发布或部署。未实测移动端、读屏软件、真实 SSH 或远程部署。初验记录的深色历史状态文字可读性仍是范围外观察项。
+
+## Windows 便携版 v0.2.3 候选包复验
+
+2026-12-26 · DONE · Windows 实机验收通过。基线 [v0.2.2](https://github.com/xifeng12/jar-deploy-manager/commit/15f1764daa561c539b1c4e6c41c97fb7a18c27e0)，实现 [9a77377](https://github.com/xifeng12/jar-deploy-manager/commit/9a773774460a6e8a5a150d3b9fb91dfd3fa15c0e)，分支 `fix/scheduled-jar-selection-v0.2.3`。
+
+**修正原验收结论。** 上一轮模拟接口允许同一 JAR 归属两台服务器，只验证了目标 IP。正式版 v0.2.2 的后端要求 JAR 唯一归属。以两台服务器分别关联不同 JAR，上传两包后只选第二台，原版仍提交两个包，浅色和深色下键盘、鼠标合计 4 次均返回 HTTP 400。新增的列表断言也能在旧版静态资源上复现这一问题。
+
+现在保留完整上传集合，按当前目标筛出关联包，右侧只读列表、数量和定时部署或重启请求使用相同筛选结果。后端归属校验保持不变。用实现提交的源码归档在 Windows 构建 `jar-deploy-manager-windows-x64-v0.2.3.zip`，共 18,684,265 字节，SHA-256 为 `2ee0ad650d3aaaf76e6ce219ebe3e4e53fc08542142e7b8eecee8ef3676dceac`。解压文件与压缩包逐项一致，EXE 通过 HTTP 提供的 19 个静态文件均与源码归档一致。
+
+| Windows Edge 159.0.4402.78 无头模式，浅色 1440×900 和深色 1280×720 | 实测结果 |
+| --- | --- |
+| 上传 api.jar 和 worker.jar，切换目标后编辑任务名 | 第一台 127.0.0.10 只显示 api.jar，第二台 127.0.0.11 只显示 worker.jar，失焦后选中标记仍准确。清空选择后列表为空，创建操作未发请求。 |
+| 键盘选第二台定时部署，鼠标选第二台定时重启 | 4 次均只提交第二台和 worker.jar。恢复全选、单独重传 worker.jar 的另外 4 次也通过。8 次均返回 200，页面显示等待中，请求、响应、任务列表和磁盘记录一致。 |
+| 重启应用并清理 | 首轮脚本误把表单“仅重启”当作列表徽标，改为精确检查“重启”后用原包重跑。首轮两条重启任务重开应用后仍与原记录一致。所有临时任务已取消并删除。 |
+| 保留另外三项 UI 行为 | 提示出现时 14 次确认均各发一次请求，2 次取消均未发请求。两种主题均可按名称定位并打开两台服务器对应的日志窗口。BeX5 立即和定时两个面板的 ZIP 选择、替换、清空及定时保存后重置通过。 |
+
+`npm run build` 与三组 Chromium 回归通过，[JAR 回归](../scripts/check_jar_selection.py) 另覆盖同一台服务器有两个已上传包时的显示及提交。Windows 按项目打包流程运行 pytest，142 项通过，5 项因 OpenSSH 或 rsync 环境跳过，WSL 的 13 项传输检查包含这 5 项且全部通过。另有 13 项 JAR 归属检查通过。
+
+实机验证使用临时数据目录和回环地址，定时任务走打包后端。提示交互另模拟了 HTTP 503。未等待定时触发、连接生产服务器、执行远端部署或下载真实日志。止于修复分支和本地候选包，未合并、打标签或发布。
