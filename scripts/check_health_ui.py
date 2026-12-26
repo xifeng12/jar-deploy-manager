@@ -87,6 +87,7 @@ def main():
 
         page.locator(".server-search-input").fill("es7")
         expect(server.locator(".server-jar-row")).to_have_count(1)
+        expect(server.get_by_role("button", name="下载日志 192.0.2.1 land-es7-biz.jar", exact=True)).to_be_visible()
         server.get_by_title("编辑", exact=True).click()
         expect(page.locator(".jar-config-card")).to_have_count(2)
         page.get_by_placeholder("例如：GIS服务 / 查询服务 / 批处理服务").fill("更新应用服务器")
@@ -126,6 +127,12 @@ def main():
         page.evaluate("data => window.__emit('operation_started', data)", operation)
         page.evaluate("data => window.__emit('operation_done', data)", {"operation_id": old_id, "operation": "restart", "status": "completed", "success": 2, "fail": 0, "skip": 0})
         expect(deploy_button).to_be_disabled()
+        expect(page.get_by_text("重启完成：成功 2，失败 0，跳过 0", exact=True)).to_be_in_viewport()
+        assert page.locator(".toast-stack").evaluate("""e => {
+            const bottom = e.getBoundingClientRect().bottom;
+            return bottom <= document.querySelector('.app-main').getBoundingClientRect().top
+                && (e.scrollHeight <= e.clientHeight || getComputedStyle(e).overflowY === 'auto');
+        }""")
         page.screenshot(path=output / f"{args.label}-running.png", full_page=True)
 
         page.reload()
@@ -136,6 +143,21 @@ def main():
         page.evaluate("data => window.__emit('operation_done', data)", operation)
         expect(deploy_button).to_be_enabled()
         expect(page.locator(".deploy-actions button").filter(has_text="停止部署")).to_have_count(0)
+        failure = page.locator(".react-toast").filter(has_text="部署失败")
+        failure.evaluate("e => Promise.all(e.getAnimations().map(a => a.finished))")
+        expect(failure).to_be_in_viewport()
+        page.screenshot(path=output / f"{args.label}-retry.png")
+        toast = failure.bounding_box()
+        button = deploy_button.bounding_box()
+        assert (
+            toast["y"] + toast["height"] <= button["y"]
+            or button["y"] + button["height"] <= toast["y"]
+            or toast["x"] + toast["width"] <= button["x"]
+            or button["x"] + button["width"] <= toast["x"]
+        ), (toast, button)
+        with page.expect_response("**/api/deploy"):
+            deploy_button.click()
+        expect(failure).to_be_visible()
         page.get_by_role("tab", name="历史记录").click()
         expect(page.locator(".history-pane")).to_contain_text("成功 0，失败 1")
         page.screenshot(path=output / f"{args.label}-history.png", full_page=True)

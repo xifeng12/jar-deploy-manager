@@ -130,6 +130,21 @@ def main():
         expect(page.get_by_text("定时任务创建成功", exact=True)).to_be_visible()
         assert submitted[-1][0] == "/api/scheduled-tasks"
         assert submitted[-1][1]["scheduled_at"] == f"{scheduled_date}T09:05:00"
+
+        jars[NAMES[2]] = {"name": NAMES[2], "size": 1024}
+        page.reload()
+        expect(page.locator(".jar-item")).to_have_count(2)
+        page.get_by_role("tab", name="定时任务").click()
+        targets = page.get_by_label("目标服务器", exact=True)
+        targets.select_option("192.0.2.9")
+        date_input.fill(scheduled_date)
+        time_input.fill("09:30")
+        expect(targets.get_by_role("option", name="192.0.2.8")).not_to_contain_text("已选")
+        expect(targets.get_by_role("option", name="192.0.2.9")).to_contain_text("已选")
+        page.screenshot(path=output / f"{args.label}-schedule-target.png")
+        create_task.click()
+        expect(page.get_by_text("定时任务创建成功", exact=True)).to_be_visible()
+        assert submitted[-1][1]["servers"] == ["192.0.2.9"]
         assert errors == [], errors
         print(json.dumps({"result": "PASS", "requests": submitted, "page_errors": errors}, ensure_ascii=False))
         browser.close()

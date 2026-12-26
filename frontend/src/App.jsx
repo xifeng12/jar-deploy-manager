@@ -201,7 +201,7 @@ export default function App() {
 
   function toast(message, type = 'info') {
     const id = Date.now() + Math.random();
-    setToasts((items) => [...items, { id, message, type }]);
+    setToasts((items) => [{ id, message, type }, ...items]);
     setTimeout(() => setToasts((items) => items.filter((item) => item.id !== id)), 3200);
   }
 
@@ -936,6 +936,7 @@ export default function App() {
             <SegmentedControlItem value="jar" label="JAR 后端" icon={<i className="bi bi-box-seam" aria-hidden="true" />} />
             <SegmentedControlItem value="bex5" label="BeX5 更新" icon={<i className="bi bi-window" aria-hidden="true" />} />
           </SegmentedControl>
+          {!(settingsOpen || bex5SettingsOpen || serverModalOpen || logHistoryOpen || logDownloadOpen) && <ToastStack />}
           <div className="nav-tools">
             <IconButton id="darkModeToggle" label="深色模式" aria-pressed={darkMode} variant="ghost" size="lg"
               icon={<i className={`bi ${darkMode ? 'bi-sun' : 'bi-moon-stars'}`} aria-hidden="true" />}
@@ -1004,8 +1005,8 @@ export default function App() {
                                 <span className="jar-name-text">{name}</span>
                                 <span className={`jar-local-tag ${hasFile ? 'has' : 'missing'}`}>{hasFile ? '本地有' : '本地无'}</span>
                               </button>
-                              <button type="button" className="jar-row-action" title="下载日志" onClick={(e) => { e.stopPropagation(); openLogDownload(server.ip, name); }}>
-                                <i className="bi bi-file-earmark-arrow-down" />
+                              <button type="button" className="jar-row-action" title="下载日志" aria-label={`下载日志 ${server.ip} ${name}`} onClick={(e) => { e.stopPropagation(); openLogDownload(server.ip, name); }}>
+                                <i className="bi bi-file-earmark-arrow-down" aria-hidden="true" />
                               </button>
                             </div>
                           );
@@ -1254,8 +1255,6 @@ export default function App() {
           onClose={() => setLogDownloadOpen(false)}
         />
       )}
-
-      {!(settingsOpen || bex5SettingsOpen || serverModalOpen || logHistoryOpen || logDownloadOpen) && <ToastStack />}
     </div>
   );
   return (
@@ -1372,7 +1371,11 @@ function ScheduledPanel({ draft, setDraft, serverOptions, setScheduleServers, cr
           <div className="col-md-6">
             <label className="form-label small mb-1" htmlFor="schedule-targets">目标服务器</label>
             <select id="schedule-targets" className="form-select form-select-sm schedule-multi-select" multiple value={draft.servers} onChange={(e) => setScheduleServers(Array.from(e.target.selectedOptions).map((opt) => opt.value))}>
-              {serverOptions.map((server) => <option key={server.ip} value={server.ip}>{server.ip} ({(server.jars || []).length}个JAR)</option>)}
+              {serverOptions.map((server) => (
+                <option key={server.ip} value={server.ip}>
+                  {server.ip} ({(server.jars || []).length}个JAR){draft.servers.includes(server.ip) && ' · 已选'}
+                </option>
+              ))}
             </select>
           </div>
           <div className="col-md-6">

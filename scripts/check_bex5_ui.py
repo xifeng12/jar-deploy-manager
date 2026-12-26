@@ -105,7 +105,7 @@ def main():
 
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
-        page = browser.new_page(viewport={'width': 1280, 'height': 900}, color_scheme='light')
+        page = browser.new_page(viewport={'width': 1280, 'height': 900}, color_scheme='light', locale='en-US')
         page.on('pageerror', lambda error: errors.append(str(error)))
         page.on('dialog', lambda dialog: dialog.accept() if accept_dialogs else dialog.dismiss())
         page.route('**/*', handle)
@@ -129,6 +129,22 @@ def main():
         panel = page.locator('.bex5-main')
         submit = panel.get_by_role('button', name='开始 BeX5 更新', exact=True)
         expect(submit).to_be_disabled()
+        empty_slots = panel.get_by_text('未选择', exact=True)
+        expect(empty_slots).to_have_count(2)
+        expect(empty_slots.first).to_be_visible()
+        expect(empty_slots.last).to_be_visible()
+        dist_input = panel.get_by_label('前端压缩包', exact=True)
+        with page.expect_file_chooser() as picker:
+            dist_input.press('Enter')
+        picker.value.set_files(file('first.zip'))
+        expect(panel.get_by_text('first.zip', exact=True)).to_be_visible()
+        dist_input.set_input_files(file('replacement.zip'))
+        expect(panel.get_by_text('replacement.zip', exact=True)).to_be_visible()
+        panel.get_by_role('button', name='清除前端压缩包').click()
+        expect(dist_input).to_have_value('')
+        expect(empty_slots).to_have_count(2)
+        expect(submit).to_be_disabled()
+        shot('archive-cleared-desktop-light')
         page.get_by_role('button', name='BeX5 设置', exact=True).click()
         page.get_by_role('dialog').get_by_role('button', name='测试已保存的连接').click()
         identity = panel.get_by_role('region', name='SSH 主机身份确认')
@@ -155,6 +171,7 @@ def main():
             expect(panel.locator('.bex5-scope strong')).to_have_text(modes[expected])
             if expected == 3:
                 panel.get_by_role('tab', name='定时任务', exact=True).click()
+                expect(empty_slots).to_have_count(2)
                 panel.get_by_role('tab', name='立即更新', exact=True).click()
                 assert panel.get_by_label('前端压缩包', exact=True).evaluate('input=>input.files[0].name') == 'dist.zip'
                 shot('archive-desktop-light')
@@ -199,6 +216,9 @@ def main():
         time_input.press_sequentially('9:05')
         schedule_button.click()
         expect(panel.locator('.bex5-task')).to_have_count(1)
+        expect(empty_slots).to_have_count(2)
+        expect(empty_slots.first).to_be_visible()
+        expect(empty_slots.last).to_be_visible()
         assert f'{scheduled_date}T09:05'.encode() in submission_bodies[-1]
         shot('scheduled-desktop-dark')
         panel.get_by_role('button', name='取消任务', exact=True).click()

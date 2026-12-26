@@ -72,7 +72,11 @@ function ArchiveInput({ id, label, hint, value, onChange, disabled }) {
         <label htmlFor={id}><i className="bi bi-file-earmark-zip" aria-hidden="true" /> {label}</label>
         {value && <button type="button" className="btn btn-sm btn-link" disabled={disabled} onClick={() => onChange(null)} aria-label={`清除${label}`}>清除</button>}
       </div>
-      <input id={id} ref={inputRef} type="file" className="form-control form-control-sm" accept=".zip" disabled={disabled} onChange={(event) => onChange(event.target.files[0] || null)} />
+      <div className="bex5-zip-picker form-control form-control-sm">
+        <span aria-hidden="true">{value ? '替换文件' : '选择文件'}</span>
+        <span id={`${id}-name`}>{value?.name || '未选择'}</span>
+        <input id={id} ref={inputRef} type="file" aria-describedby={`${id}-name`} accept=".zip" disabled={disabled} onChange={(event) => onChange(event.target.files[0] || null)} />
+      </div>
       <span className="bex5-help">{hint}</span>
     </div>
   );
