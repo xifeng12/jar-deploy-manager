@@ -136,15 +136,54 @@ def main():
         expect(page.locator(".jar-item")).to_have_count(2)
         page.get_by_role("tab", name="定时任务").click()
         targets = page.get_by_label("目标服务器", exact=True)
+        scheduled_jars = page.get_by_label("JAR包", exact=True).locator('option:not([value=""])')
         targets.select_option("192.0.2.9")
         date_input.fill(scheduled_date)
         time_input.fill("09:30")
         expect(targets.get_by_role("option", name="192.0.2.8")).not_to_contain_text("已选")
         expect(targets.get_by_role("option", name="192.0.2.9")).to_contain_text("已选")
+        expect(scheduled_jars).to_have_text([NAMES[2]])
         page.screenshot(path=output / f"{args.label}-schedule-target.png")
         create_task.click()
         expect(page.get_by_text("定时任务创建成功", exact=True)).to_be_visible()
-        assert submitted[-1][1]["servers"] == ["192.0.2.9"]
+        assert submitted[-1] == ("/api/scheduled-tasks", {
+            "type": "deploy", "name": "", "servers": ["192.0.2.9"], "jars": [NAMES[2]],
+            "scheduled_at": f"{scheduled_date}T09:30:00",
+        })
+
+        targets.select_option([])
+        expect(scheduled_jars).to_have_count(0)
+        date_input.fill(scheduled_date)
+        time_input.fill("10:30")
+        before = len(submitted)
+        create_task.click()
+        expect(page.get_by_text("请选择目标服务器", exact=True)).to_be_visible()
+        assert len(submitted) == before
+
+        targets.select_option(["192.0.2.8", "192.0.2.9"])
+        expect(scheduled_jars).to_have_text(NAMES[1:])
+        targets.select_option("192.0.2.8")
+        expect(scheduled_jars).to_have_text([NAMES[1]])
+        page.get_by_role("radio", name="仅重启").check()
+        with page.expect_response(lambda r: r.url.endswith("/api/scheduled-tasks") and r.request.method == "POST"):
+            create_task.click()
+        assert submitted[before:] == [("/api/scheduled-tasks", {
+            "type": "restart", "name": "", "servers": ["192.0.2.8"], "jars": [NAMES[1]],
+            "scheduled_at": f"{scheduled_date}T10:30:00",
+        })]
+
+        jars[NAMES[0]] = {"name": NAMES[0], "size": 1024}
+        page.reload()
+        expect(page.locator(".jar-item")).to_have_count(3)
+        page.get_by_role("tab", name="定时任务").click()
+        targets.select_option("192.0.2.8")
+        expect(scheduled_jars).to_have_text([NAMES[1], NAMES[0]])
+        date_input.fill(scheduled_date)
+        time_input.fill("11:30")
+        create_task.click()
+        expect(page.get_by_text("定时任务创建成功", exact=True)).to_be_visible()
+        assert submitted[-1][1]["servers"] == ["192.0.2.8"]
+        assert submitted[-1][1]["jars"] == [NAMES[1], NAMES[0]]
         assert errors == [], errors
         print(json.dumps({"result": "PASS", "requests": submitted, "page_errors": errors}, ensure_ascii=False))
         browser.close()

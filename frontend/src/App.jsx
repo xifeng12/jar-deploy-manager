@@ -854,8 +854,6 @@ export default function App() {
   }
 
   async function createScheduledTask() {
-    const taskServers = Array.from(new Set(scheduleDraft.servers));
-    const taskJars = Array.from(new Set(scheduleDraft.jars));
     if (!taskServers.length) {
       toast('请选择目标服务器', 'warning');
       return;
@@ -876,7 +874,7 @@ export default function App() {
         body: JSON.stringify({
           type: scheduleDraft.type,
           name: scheduleDraft.name,
-          servers: taskServers,
+          servers: taskServers.map((server) => server.ip),
           jars: taskJars,
           scheduled_at: `${scheduleDraft.date}T${time}:00`
         })
@@ -911,9 +909,14 @@ export default function App() {
     ...jars.map((jar) => jar.name),
     ...servers.flatMap((server) => (server.jars || []).map(getJarName))
   ])).sort();
-  const scheduleServerOptions = scheduleDraft.jars.length
-    ? servers.filter((server) => (server.jars || []).some((jar) => scheduleDraft.jars.includes(getJarName(jar))))
-    : servers;
+  const uploadedJars = new Set(scheduleDraft.jars);
+  const scheduleServerOptions = servers.map((server) => ({
+    ip: server.ip,
+    jars: (server.jars || []).map((jar) => normalizeJarName(getJarName(jar))).filter((name) => uploadedJars.has(name))
+  })).filter((server) => !uploadedJars.size || server.jars.length);
+  const taskServers = scheduleServerOptions.filter((server) => scheduleDraft.servers.includes(server.ip));
+  const selectedTaskJars = new Set(taskServers.flatMap((server) => server.jars));
+  const taskJars = scheduleDraft.jars.filter((name) => selectedTaskJars.has(name));
   const availableScriptOptions = Array.from(new Set([...scriptOptions, ...unmatchedScripts])).sort();
   const pendingScheduled = scheduledTasks.filter((task) => task.status === 'pending').length;
 
@@ -1118,6 +1121,7 @@ export default function App() {
                 draft={scheduleDraft}
                 setDraft={setScheduleDraft}
                 serverOptions={scheduleServerOptions}
+                taskJars={taskJars}
                 setScheduleServers={setScheduleServers}
                 createScheduledTask={createScheduledTask}
                 tasks={scheduledTasks}
@@ -1342,7 +1346,7 @@ function LogDownloadModal({ info, files, selected, saveDir, loading, downloading
   );
 }
 
-function ScheduledPanel({ draft, setDraft, serverOptions, setScheduleServers, createScheduledTask, tasks, deleteScheduledTask }) {
+function ScheduledPanel({ draft, setDraft, serverOptions, taskJars, setScheduleServers, createScheduledTask, tasks, deleteScheduledTask }) {
   const statusMap = {
     pending: ['bg-warning text-dark', '等待中'],
     running: ['bg-primary', '执行中'],
@@ -1373,19 +1377,19 @@ function ScheduledPanel({ draft, setDraft, serverOptions, setScheduleServers, cr
             <select id="schedule-targets" className="form-select form-select-sm schedule-multi-select" multiple value={draft.servers} onChange={(e) => setScheduleServers(Array.from(e.target.selectedOptions).map((opt) => opt.value))}>
               {serverOptions.map((server) => (
                 <option key={server.ip} value={server.ip}>
-                  {server.ip} ({(server.jars || []).length}个JAR){draft.servers.includes(server.ip) && ' · 已选'}
+                  {server.ip} ({server.jars.length}个JAR){draft.servers.includes(server.ip) && ' · 已选'}
                 </option>
               ))}
             </select>
           </div>
           <div className="col-md-6">
             <label className="form-label small mb-1" htmlFor="schedule-jars">JAR包</label>
-            <select id="schedule-jars" className="form-select form-select-sm schedule-multi-select schedule-jar-select" multiple size={10} value={draft.jars} disabled title="JAR包由上传自动关联，不能手动选择">
-              {draft.jars.length
-                ? draft.jars.map((jar) => <option key={jar} value={jar}>{jar}</option>)
-                : <option value="">上传JAR后自动关联</option>}
+            <select id="schedule-jars" className="form-select form-select-sm schedule-multi-select schedule-jar-select" multiple size={10} value={taskJars} disabled title="按目标服务器自动筛选已上传的JAR包">
+              {taskJars.length
+                ? taskJars.map((jar) => <option key={jar} value={jar}>{jar}</option>)
+                : <option value="">{draft.jars.length ? '选择目标服务器后显示关联包' : '上传JAR后自动关联'}</option>}
             </select>
-            <div className="schedule-readonly-note">JAR包由上传自动关联，删除JAR会同步清理。</div>
+            <div className="schedule-readonly-note">仅显示所选服务器关联的已上传JAR包。</div>
           </div>
         </div>
       </div>
