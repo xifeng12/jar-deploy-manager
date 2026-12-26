@@ -12,7 +12,7 @@
 
 ## Windows 便携版
 
-下载 [Windows x64 便携包](https://github.com/xifeng12/jar-deploy-manager/releases/download/v0.2.1/jar-deploy-manager-windows-x64-v0.2.1.zip)，完整解压到 Windows 本地磁盘，双击 `jar-deploy-manager.exe`。首次启动会在 EXE 同级目录创建 `data/`、`jars/`、`logs/`、`scheduled_tasks.json` 与 `known_hosts`；可用 `DEPLOY_HOME` 指定另一运行目录。
+下载 [Windows x64 便携包](https://github.com/xifeng12/jar-deploy-manager/releases/download/v0.2.2/jar-deploy-manager-windows-x64-v0.2.2.zip)，完整解压到 Windows 本地磁盘，双击 `jar-deploy-manager.exe`。首次启动会在 EXE 同级目录创建 `data/`、`jars/`、`logs/`、`scheduled_tasks.json` 与 `known_hosts`；可用 `DEPLOY_HOME` 指定另一运行目录。
 
 同一 Windows 会话中，使用同一运行目录再次启动 EXE 时，原进程会在浏览器中打开它实际监听的地址。传入 `--no-browser` 时不打开页面。选择不同的 `DEPLOY_HOME` 可以同时运行独立实例。关闭原控制台窗口会停止本地服务。
 
